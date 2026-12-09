@@ -511,7 +511,12 @@ defences exist to stop a loop costing API budget, not to stop a runaway.
 ### What is on disk
 
 `outbound_queue` pending rows with their backoff, `sent_values`, and the stubs. All in
-Postgres, nothing in memory. Inflight rows sweep back to pending on restart.
+Postgres, nothing in memory. Inflight rows whose **lease has expired** become verify rows
+on restart, with the three-case read-back from 4, item 8 — not a blind resend. The lease
+is what lets a restarting node tell its own crashed rows from another node's live ones.
+
+Nothing inbound queues during the outage, because the webhooks never arrive at all. The
+whole outage is a portal-side problem.
 
 ### Why per-row backoff is the wrong mechanism here
 
@@ -523,7 +528,10 @@ Per-row backoff with a 5-minute ceiling, applied to a backlog of 13,280 rows:
 
 That is over half the 80 req/s budget spent on retries that cannot succeed, for six
 hours, achieving nothing. So: a **circuit breaker** instead. One probe, resume on
-success.
+success, probing every 10 seconds with jitter. The interval has to sit well under 30
+seconds, because it is the entire delay between Salesforce recovering and the 30-second
+clock restarting. Six hours of probing is `21,600 ÷ 10 = 2,160` calls, nothing against
+the budget. Half-open on success: a small batch, then full rate.
 
 ### The arithmetic
 
@@ -549,6 +557,17 @@ Naive, ignoring failures and new arrivals:
 ```
 
 Coalescing (1.10) makes 13,280 an upper bound, not an estimate.
+
+**Assumption: a 5% failure rate.** The brief gives no figure. The conclusion is not
+sensitive to it — at 20% failure:
+
+```
+80 × 0.8 = 64 req/s effective
+64 − 0.6148 = 63.385 req/s net
+13,279.6 ÷ 63.385 = 209.5 s = 3.49 minutes
+```
+
+Still under four minutes.
 
 ### What does not drain
 
@@ -580,3 +599,29 @@ Named rather than designed around, since code is optional:
   second row and phantom stubs.
 - `attempts` and `next_attempt_at` with a dead-letter state, so a poison event is not
   head-of-line retried forever.
+
+---
+
+## 13. Three numbers I would watch
+
+**1. Age of the oldest pending row in `outbound_queue`.** Depth hides a poisoned row
+sitting for hours; age does not. Warn at 60 seconds. Page the on-call engineer at 5
+minutes. Suppressed while the breaker is open, where the drain slope is watched instead.
+
+**2. End-to-end sync lag, p99, per direction** — from `edited_at` or `occurredAt` to the
+other side actually holding the value. This is the real SLO. Warn at 20 seconds, page at
+30 seconds sustained for 2 minutes. Measured separately per direction because they fail
+differently: inbound is webhook delivery, outbound is our queue.
+
+**3. Salesforce API outcomes, split 429 / 5xx / 4xx.** One number would hide three
+different incidents.
+
+| outcome | threshold | action |
+|---|---|---|
+| 429 | over 1% | page — it means the limiter is wrong |
+| 5xx | over 5% for 2 minutes | open the breaker and notify; escalate to the client only past the 6-hour window, because that is when the inbound gap grows beyond what this design covers |
+| 4xx | over 0.1% | page, and call the integration owner — it never self-heals, and it may be a Salesforce validation-rule change |
+
+**A fourth, watched but not counted in the three: inbound webhook arrival rate hitting
+zero.** That failure mode is silence, and all three numbers above stay green straight
+through it.
