@@ -94,9 +94,13 @@ Only portal edits spend the Salesforce API cap. Salesforce-side edits arrive as
 webhooks, which the brief places outside the cap.
 
 ```
-portal share        750 ÷ 3,150 = 0.2381 = 23.81%
-sustained outbound  2.5821 × 0.2381 = 0.61 edits/s
-burst outbound      4.3035 × 0.2381 = 1.02 edits/s
+portal share        750 ÷ 3,150 = 5/21 = 0.238095 (23.81%)
+Salesforce share  2,400 ÷ 3,150 = 16/21 = 0.761905 (76.19%)
+
+The fractions are canonical. Every product below is computed from 5/21 and 16/21, not
+from the rounded decimals, so the divisions reproduce exactly.
+sustained outbound  2.5821 × 5/21 = 0.6148 edits/s
+burst outbound      4.3035 × 5/21 = 1.0247 edits/s
 ```
 
 Coalescing (1.10) means these are upper bounds, not estimates: two edits to the same
@@ -162,6 +166,20 @@ Attribution gets weaker in the full-record case regardless: `changedBy` is one p
 the whole payload, but the city may not be theirs. We know what changed and when we
 learned it, not reliably who changed it.
 
+**What that costs, demonstrated on the brief's own example.** Finance sets city = Noida
+at 11:30:00; it applies locally and an outbound row goes pending. Sales changes the phone
+at 11:30:02, and Salesforce emits a full-record snapshot carrying the new phone and the
+*old* city. The snapshot wins current on every differing field, so city reverts; the
+pending portal edit drops to history with `applied = false`; and the cancellation rule in
+7 removes the outbound row. Noida is gone from both sides, and nobody ever edited city in
+Salesforce.
+
+That is the brief's headline scenario failing. It is shown here rather than hidden,
+because it is the cost of the fallback rather than a defect in it: with one timestamp for
+a whole snapshot there is no honest way to order that city value against the portal edit.
+It is also why the per-field-modified-timestamp question is the one that decides whether
+this design survives a full-record payload at all.
+
 See [ADR-0002](adr/0002-full-record-snapshot-policy.md).
 
 ### 1.7 Edits missed during the outage
@@ -175,7 +193,7 @@ The cost of that assumption, at the business-hours mean and the Salesforce-side 
 ```
 outage seconds            6 × 3600 = 21,600 s
 edits in the window       21,600 × 0.8607 = 18,591.12 edits
-Salesforce-side share     18,591.12 × 0.7619 = 14,164.66 edits
+Salesforce-side share     18,591.12 × 16/21  = 14,164.66 edits
 ```
 
 Worst case is an outage landing at month end, which runs at the sustained peak — 3× the
@@ -183,13 +201,15 @@ business-hours mean by construction:
 
 ```
 edits in the window       21,600 × 2.5821 = 55,773.36 edits
-Salesforce-side share     55,773.36 × 0.7619 = 42,494.0 edits
+Salesforce-side share     55,773.36 × 16/21  = 42,494.0 edits
 ```
 
-Both are stated; the design is built for the worse one. Those are Salesforce edits we
-never hear about. Under the changed-fields assumption only an edit to that same field
-heals the record, and for a billing city that is possibly never. This is a named gap with
-no fix, not an oversight.
+Both are stated as **worst case**; the design is built for the worse one. The brief says
+webhooks sent during the window **may** never arrive — not that they never do — so these
+figures are the upper bound on what is lost, not a prediction. Those are Salesforce edits
+we may never hear about. Under the changed-fields assumption only an edit to that same
+field heals the record, and for a billing city that is possibly never. This is a named
+gap with no fix, not an oversight.
 
 **If the answer is yes.** Recovery gets a reconciliation sweep that runs through the same
 inbound path and the same dedupe. Those are calls we make, so they spend the same cap:
@@ -198,6 +218,10 @@ inbound path and the same dedupe. Those are calls we make, so they spend the sam
 mean case     14,164.66 ÷ 80 req/s = 177.06 s = 2.951 minutes
 worst case    42,494.0  ÷ 80 req/s = 531.18 s = 8.853 minutes
 ```
+
+That sweep and the outbound drain in 10 are **alternative branches, not concurrent
+demands** on the cap: the sweep exists only if the replay API does, and 1.7 assumes it
+does not. They are never both spending the budget in the same minutes.
 
 See [ADR-0001](adr/0001-no-salesforce-replay-api.md).
 
@@ -222,7 +246,15 @@ cross-system comparison, where there is no alternative.
 
 Not the client clock, and not the time the form was opened.
 
-**Cross-system ties** fall to origin rank, then event id.
+**Cross-system ties** fall to origin rank, then source id. Both keys are defined, because
+an undefined tiebreak is not a rule:
+
+- **Origin rank: Salesforce over portal.** Last resort only, and the resulting
+  `field_history` row is logged **tiebreak decided**, so a value chosen this way is
+  visible as such rather than passing for a time-decided one.
+- **Source id.** A webhook has `eventId`. A portal edit has none, so it gets
+  `portal:record_id:field:version` — unique, and ordered within a field by the version
+  counter.
 
 **Clock skew.** `edited_at` and `occurredAt` are two wall clocks on two systems. Assuming a
 bounded skew of 2 seconds, with NTP **slewing rather than stepping** on both sides: if the
@@ -242,30 +274,50 @@ See [ADR-0003](adr/0003-per-record-version-counter.md).
 ### 1.9 The "recently sent" window
 
 Five minutes. The same constant as loop suppression, defined once rather than twice:
-longer than the worst write-to-echo gap, short enough not to swallow real changes.
-
 The fingerprint matched inside that window is compared on a **normalised** form —
-trimmed, email lowercased, phone in E.164, picklists canonical — because Salesforce
-normalises values and a raw comparison would silently miss our own echo.
+trimmed, email lowercased, phone in E.164, picklists canonical.
 
-The fingerprint is **single use**: our own echo consumes the entry. A genuine later
-change to that same value is therefore not swallowed, which closes the A → B → A case.
+**Assumption: Salesforce normalises stored values, and in these ways.** The brief says
+nothing about it, and I have not verified which normalisations Salesforce actually
+performs. Getting it wrong in either direction is costly: too little and we miss our own
+echo, too much and we over-match a genuine change and drop it silently. So the normaliser
+is **configurable per field** rather than hard-coded, and this stays an assumption rather
+than an assertion about Salesforce behaviour.
+
+**The fingerprint's lifecycle**, because a stale entry suppresses a real change:
+
+- It is written before the call and matched inside the window.
+- It carries a **count equal to the number of sends**, so a retried send has two
+  suppressions available and the second echo is not applied as a fresh inbound change.
+- **Cancelling or dead-lettering the outbound row removes the fingerprint.** Without
+  that, a cancelled send leaves a live entry that swallows a genuine Salesforce edit
+  carrying the same value — no history row, permanent divergence on that field.
+
+With those two rules the A → B → A case is closed.
 
 See [ADR-0004](adr/0004-five-minute-recently-sent-window.md).
 
 ### 1.10 Two portal users editing the same field
 
-**What the loser sees.** Optimistic concurrency. The save carries the field version the
-user loaded; if it has moved, the save is rejected and the user is shown the current
-value rather than having their edit silently eaten. For a finance portal correcting
-billing data, a silent overwrite is the wrong default.
+**What the loser sees.** Optimistic concurrency, scoped deliberately: the save carries
+the field version the user loaded, and it is rejected **only when another portal edit
+moved that field**. If the version moved because an inbound Salesforce edit bumped it,
+the save is not rejected — it falls through to the merge rule in 7, where the newer
+timestamp can still win.
+
+That scoping is the whole point. Rejecting on a Salesforce-origin bump would refuse a
+finance correction in favour of a stale value, on the system built for finance
+corrections, and the merge rule that exists to arbitrate it would never run.
+
+When the rejection does fire, the user is shown the current value rather than having
+their edit silently eaten. For a finance portal correcting billing data, a silent
+overwrite is the wrong default.
 
 This is a product decision and needs the client's confirmation. If they want last-write-
 wins, the mechanism stays and we simply stop rejecting.
 
-The guard only works portal against portal, where we hold the version. Portal against
-Salesforce cannot be guarded the same way, because we may not know about the Salesforce
-edit yet.
+The guard is portal against portal by construction. Portal against Salesforce is not
+guarded this way — it is merged, not refused.
 
 Two kinds of losing, named deliberately, because they are different facts:
 
@@ -319,7 +371,21 @@ identical edits collide, so it stays a second line and not the primary.
 
 ---
 
-### 1.14 Open questions
+### 1.14 A Salesforce read operation
+
+**Assumption: we can read a record from Salesforce, not only create and update it.** The
+brief grants "the create and update operations Salesforce already documents" and says to
+mark any API it does not give us. Three mechanisms need a read:
+
+- the verify read-back that resolves an inflight call after a crash (3, item 8);
+- the circuit-breaker probe (10);
+- the reconciliation sweep, in the branch where the replay API exists (1.7).
+
+Reads spend the same cap. If the answer is that we cannot read, inflight ambiguity has no
+honest resolution and the probe has to become a cheap write against a scratch record
+instead — a materially worse design, which is why this is listed as an open question too.
+
+### 1.15 Open questions
 
 1. **Can we ask Salesforce for the records that changed during the outage window?** The
    whole of 1.7 turns on the answer, and missing data cannot be recovered after the fact.
@@ -336,11 +402,16 @@ identical edits collide, so it stays a second line and not the primary.
    Without them the brief's own history requirement cannot be met — see 1.6.
 7. **Does a Salesforce redelivery reuse the `eventId`?** See 1.13.
 8. **Does the client want rejection or last-write-wins when two portal users collide on a
-   field?** Rejection is the default chosen here; the mechanism supports either — see
-   1.10.
-
----
-
+   field?** Rejection is the default chosen here; the mechanism supports either — see 1.10.
+9. **Can we read a record through the Salesforce API, or only create and update it?**
+   Three mechanisms depend on it — see 1.14.
+10. **Do webhooks carry a signature or a shared secret we can verify?** The inbound path
+    treats verification as a security boundary (3, item 5), and the brief grants no
+    mechanism for it.
+11. **Is `eventId` comparable or monotonic?** It is used as a tiebreak key in 1.8.
+    Uniqueness is enough for that use; ordering is not claimed.
+12. **Does Salesforce normalise stored values, and how?** Loop defence 3 compares on a
+    normalised form — see 1.9.
 
 ---
 
@@ -636,8 +707,11 @@ Postgres, nothing in memory. Inflight rows whose **lease has expired** become ve
 on restart, with the three-case read-back from 3, item 8 — not a blind resend. The lease
 is what lets a restarting node tell its own crashed rows from another node's live ones.
 
-Nothing inbound queues during the outage, because the webhooks never arrive at all. The
-whole outage is a portal-side problem.
+If no webhooks arrive during the outage — the worst case the brief allows — nothing
+inbound queues, and the
+whole outage is a portal-side problem. If Salesforce's event delivery survives while its
+REST API is down, the backlog below is an under-count and the 42,494 figure in 1.7 is an
+over-count. Both move on the same unknown.
 
 ### Why per-row backoff is the wrong mechanism here
 
@@ -659,7 +733,7 @@ the budget. Half-open on success: a small batch, then full rate.
 Worst case, an outage landing at month end, so the sustained peak applies.
 
 ```
-backlog         2.5821 × 0.2381 × 21,600 = 13,279.6 calls
+backlog         2.5821 × 5/21 × 21,600 = 13,279.6 calls
 ```
 
 Draining it:
@@ -693,11 +767,11 @@ Still under four minutes.
 ### What does not drain
 
 ```
-2.5821 × 0.7619 × 21,600 = 42,493.9 Salesforce edits
+2.5821 × 16/21 × 21,600 = 42,494.0 Salesforce edits
 ```
 
-Those we never hear about at all (1.7). The drain is minutes; the loss is not
-recoverable.
+Those we may never hear about at all (1.7) — the upper bound the brief allows. The drain
+is minutes; the loss is not recoverable.
 
 ---
 

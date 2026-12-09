@@ -28,8 +28,8 @@ Assume we cannot ask Salesforce what changed during the window.
 - The design stays correct under either answer.
 
 ### Negative
-- At the business-hours mean, `21,600 × 0.8607 × 0.7619 = 14,164.66` Salesforce edits are
-  never heard about. At the month-end sustained peak, `21,600 × 2.5821 × 0.7619 =
+- At the business-hours mean, `21,600 × 0.8607 × 16/21 = 14,164.66` Salesforce edits are
+  never heard about. At the month-end sustained peak, `21,600 × 2.5821 × 16/21 =
   42,494.0`.
 - Under the changed-fields assumption (ADR-0002 context), only an edit to that same field
   heals the record. For a billing city that is possibly never.
