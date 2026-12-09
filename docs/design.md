@@ -534,9 +534,21 @@ Assembled the same way: each step is decided elsewhere, this is the order.
    value go to `sent_values`, so the echo can be recognised as ours (1.9).
 6. **Call Salesforce**, under the limiter at 80 req/s, retries counted against the same
    budget (1.4).
-7. **Handle the outcome.** On a slow-down signal, back off and keep the work. On
-   sustained 5xx, the breaker opens and the drain rules in 10 take over. On 4xx, retry
-   with backoff to a dead-letter state.
+7. **Handle the outcome.** A 4xx is not one thing, so it does not get one rule. Nothing
+   here is retried with backoff: a permanent failure retried spends cap on a call that
+   can never succeed, which is the same mistake as the futile retries in 10.
+
+   | outcome | what it means | what happens |
+   |---|---|---|
+   | 429 | not permanent at all | the rate-limit path — back off, keep the work, never dead-letter |
+   | 401, 403 | credentials | refresh once; if it still fails, **pause the dispatcher** rather than burning the whole queue against a broken token, and page |
+   | 404 | the record is not there | dead-letter and page — it probably means the stub logic manufactured a phantom (5.1) |
+   | 400, 422 | validation | dead-letter immediately |
+   | 5xx sustained | Salesforce is unwell | the breaker opens and the drain rules in 10 take over |
+
+   One dead-lettered row does not stop the queue; the rest keeps draining. A spike past
+   the 0.1% threshold is a different thing — that means something systemic changed in
+   Salesforce, and that is when the dispatcher pauses (11).
 8. **The echo comes back** as a webhook and is suppressed (9).
 
 ---
@@ -709,7 +721,7 @@ different incidents.
 |---|---|---|
 | 429 | over 1% | page — it means the limiter is wrong |
 | 5xx | over 5% for 2 minutes | open the breaker and notify; escalate to the client only past the 6-hour window, because that is when the inbound gap grows beyond what this design covers |
-| 4xx | over 0.1% | page, and call the integration owner — it never self-heals, and it may be a Salesforce validation-rule change |
+| 4xx (excluding 429) | over 0.1% | page, and call the integration owner — it never self-heals, and it may be a Salesforce validation-rule change. At this threshold the dispatcher pauses: a spike means something systemic changed in Salesforce (6, step 7) |
 
 **A fourth, watched but not counted in the three: inbound webhook arrival rate hitting
 zero.** That failure mode is silence, and all three numbers above stay green straight
