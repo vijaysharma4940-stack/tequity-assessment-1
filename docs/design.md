@@ -380,10 +380,12 @@ See [ADR-0006](adr/0006-coalesce-pending-outbound-by-record-and-field.md).
 integration user.** The brief does not say what `changedBy` carries for a change made
 through the record API, so this is assumed, not given.
 
-It is load-bearing. The corrective write in 1.6 sends Salesforce a value we learned from
-Salesforce; it echoes, and the loop rule suppresses it as our own. Without this tag, 1.6
-is not correct. That makes loop suppression a prerequisite for the snapshot policy rather
-than a later feature, and the build order reflects it.
+It is load-bearing. A resend triggered by a verify row sends Salesforce a value we learned
+from Salesforce — the winner, after our own inflight loser already landed (7.1) — so it
+echoes, and the loop rule suppresses it as our own. The corrective write in 1.6 does the
+same, if the full-record fallback is ever in play. Without this tag neither is correct,
+which makes loop suppression a prerequisite for the snapshot policy rather than a later
+feature, and the build order reflects it.
 
 
 ### 1.12 Where the time and the actor come from
@@ -641,11 +643,12 @@ run in.
      and remove its fingerprint; if that row is inflight, turn it into a verify row
      (7.1). Skipping this is the permanent-divergence bug.
 5. **Do not enqueue new outbound work.** A change whose origin is Salesforce never
-   creates outbound work (9). Two named exceptions, both of which echo back to us and
-   both of which rely on loop suppression being in place first (1.11): the corrective
-   write in 1.6 — **full-record fallback only**, since under the changed-fields assumption
-   an inflight row becomes a verify row and there is no corrective enqueue at all — and a
-   resend triggered by a verify row (3, item 8).
+   creates outbound work (9). **One live exception** under the changed-fields assumption
+   adopted here: a resend triggered by a verify row (3, item 8). A second — the corrective
+   write in 1.6 — exists **only if the full-record fallback is in play**, since under
+   changed-fields an inflight row becomes a verify row and there is no corrective enqueue
+   at all. Both echo back to us, and both rely on loop suppression being in place first
+   (1.11).
 6. **Commit.** If the transaction rolls back, `processed_at` stays null and the worker
    retries it. The recovery path is our worker, never Salesforce redelivery.
 
@@ -778,7 +781,8 @@ described there is the second line: `record_id`, field, value and `occurredAt` i
 window. It is weaker, because identical edits collide, which is why it is second and not
 first.
 
-Processing is a separate pass. Claim, merge, history, and any corrective enqueue go in
+Processing is a separate pass. Marking it processed, the merge, the history and any
+corrective enqueue go in
 **one transaction**. If it rolls back, `processed_at` stays null and our own worker picks
 the event up on the next pass.
 
@@ -811,10 +815,11 @@ applies normally.
 Three defences, in order:
 
 1. **Structural.** A change whose origin is Salesforce does not enqueue outbound work.
-   This kills the common case outright. It is not absolute: 5, step 5 names the two
-   exceptions — the corrective write after an inflight call (1.6) and a resend triggered
-   by a verify row — and both exist precisely because our own write has to be undone or
-   completed. Defence 1 cannot cover those by construction, which is why defences 2 and 3
+   This kills the common case outright. It is not absolute: 5, step 5 names **one live
+   exception** in the branch adopted here — a resend triggered by a verify row — and a
+   second, the corrective write after an inflight call (1.6), only if the full-record
+   fallback is in play. Both exist precisely because our own write has to be undone or
+   completed. Defence 1 cannot cover them by construction, which is why defences 2 and 3
    carry them.
 2. **By actor.** The echo arrives with `changedBy` set to the integration user (1.11).
 3. **By fingerprint**, if that tag is not there: `record_id`, field and the normalised

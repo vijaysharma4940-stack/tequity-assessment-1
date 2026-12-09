@@ -176,12 +176,12 @@ enqueues outbound. That is not a check, it is the absence of a code path, so it 
 depend on recognising anything: no tag, no fingerprint, no window.
 
 **Layer 1 is not absolute, and the clause goes in** — anyone who has read §5 step 5 pushes
-here. It covers everything except the two places I deliberately break it: the corrective
-write after an inflight call, and a resend from a verify row. In both, the value I send is
-not one I already hold.
+here. In the branch I adopted it has exactly **one** hole: a resend from a verify row. A
+second — the corrective write after an inflight call — only if the full-record fallback is
+ever in play. In both, the value I send is not one I already hold.
 
-**Layers 2 and 3 exist for exactly those two paths**, where neither layer 1 nor
-value-equality applies. They cannot carry the general case — they are recognition
+**Layers 2 and 3 exist for the resend path**, plus the corrective write if the fallback
+applies — where neither layer 1 nor value-equality covers us. They cannot carry the general case — they are recognition
 heuristics resting on assumptions the brief never gave me. Layer 2 needs Salesforce to
 stamp `changedBy` with my integration user on API writes. Layer 3 needs the echoed value to match exactly what I
 sent — Salesforce may normalise it — and it expires after 5 minutes anyway.
