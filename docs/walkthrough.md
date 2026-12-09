@@ -67,7 +67,9 @@ beat 4 is the arithmetic.
 
 **While the diagram is still up, name the asymmetry.** Inbound webhooks are uncapped and
 unreliable; outbound calls are capped and durable. That is a picture fact rather than a
-rule, and it sets up beat 4.
+rule, and it sets up beat 4: **every mechanism I build for the outage is portal-side** —
+the queue, the breaker, the probe, the drain — because the Salesforce half has no
+mechanism at all, only the named gap.
 
 ---
 
@@ -77,14 +79,37 @@ Four rules in four minutes is one minute each, including the interleaving that m
 each one. This is the beat to rehearse against a clock, and the one to have a 2-minute
 version of ready.
 
-| rule | § |
-|---|---|
-| both sides change the same field | §7, §7.1 |
-| duplicate webhook | §8.1 |
-| older change after a newer one | §8.2 |
-| the loop | §9 |
+**Order, and why.**
 
-_Not yet interviewed._
+| | rule | § | why here |
+|---|---|---|---|
+| 1 | both sides change the same record | §7, §7.1 | the brief’s own case, and it establishes **per field, not per record** — which the other three sit on top of |
+| 2 | older change after a newer one | §8.2 | the same comparison from a different angle |
+| 3 | duplicate webhook | §8.1 | cheapest of the four, lands in twenty seconds and buys time back |
+| 4 | the loop | §9 | self-contained, and the better ending |
+
+### Minute one — the merge
+
+**On the board.**
+
+```
+T1  finance sets city = Noida in the portal
+T2  sales sets phone in Salesforce
+T3  both sync
+```
+
+**The failure, before the fix.** If anything in the system writes a whole record,
+whichever one lands second carries its own full snapshot and the city silently reverts.
+End state is the new phone and the old city. The change is gone and nobody gets an error
+anywhere.
+
+**The fix, one sentence.** The unit of storage is the field, not the record —
+`record_fields` keyed by record id and field — so city and phone are different rows and
+neither can see the other. It is not defended against; it is structurally impossible.
+
+**Close the minute on the hard case**, so nobody thinks I only answered the easy one: same
+field on both sides. One wins on the ordering tuple, and the loser stays in history with
+who set it and when.
 
 ---
 
