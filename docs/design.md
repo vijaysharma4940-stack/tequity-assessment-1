@@ -1,7 +1,6 @@
 # Two-way sync of customer and contact records — design
 
-Status: in progress. Assumptions and open questions are being settled first, then the
-subproblem order, then the rules.
+Structured to the outline the brief prescribes.
 
 ---
 
@@ -299,7 +298,17 @@ Salesforce; it echoes, and the loop rule suppresses it as our own. Without this 
 is not correct. That makes loop suppression a prerequisite for the snapshot policy rather
 than a later feature, and the build order reflects it.
 
-### 1.12 Webhook identity
+
+### 1.12 Where the time and the actor come from
+
+The brief asks this directly, because its sample portal edit carries neither.
+
+- **On a portal save**, the actor comes from the **authenticated session, server side**,
+  never from the payload. The time is `edited_at` — `clock_timestamp()` captured after
+  the row lock (1.8).
+- **On a webhook**, the actor is `changedBy` and the time is `occurredAt`, both as
+  Salesforce gives them.
+### 1.13 Webhook identity
 
 **Assumption: a redelivery reuses the same `eventId`.** If it does not, dedupe fails
 silently and we get a false history row.
@@ -310,9 +319,7 @@ identical edits collide, so it stays a second line and not the primary.
 
 ---
 
-## 2. Open questions
-
-Ranked on mitigability: I can design around bulk jobs, I can't recover missing data.
+### 1.14 Open questions
 
 1. **Can we ask Salesforce for the records that changed during the outage window?** The
    whole of 1.7 turns on the answer, and missing data cannot be recovered after the fact.
@@ -327,23 +334,61 @@ Ranked on mitigability: I can design around bulk jobs, I can't recover missing d
    they would break the whole rate estimate.
 6. **If webhooks carry full records, are per-field modified timestamps available?**
    Without them the brief's own history requirement cannot be met — see 1.6.
-7. **Does a Salesforce redelivery reuse the `eventId`?** See 1.12.
+7. **Does a Salesforce redelivery reuse the `eventId`?** See 1.13.
 8. **Does the client want rejection or last-write-wins when two portal users collide on a
    field?** Rejection is the default chosen here; the mechanism supports either — see
    1.10.
 
 ---
 
-## 3. Out of scope
-
-- Day 0 load, and any re-sync or reconciliation of the existing 5,000,000 records. Stated
-  explicitly rather than left silent.
 
 ---
 
-## 4. The subproblems, in the order I would build them
+## 2. The systems, who calls whom, and the boundary
 
-1. Record identity, and the per-field model with provenance and append-only history.
+Three parties matter.
+
+| party | owns | users |
+|---|---|---|
+| **Salesforce** | the client's CRM and its own database | sales |
+| **The portal** | our application and its Postgres database | finance, customer success |
+| **The network between them** | nothing | — |
+
+**Who calls whom.** When a record changes in Salesforce, Salesforce calls us: an HTTPS
+webhook to an endpoint we host. When a record changes in the portal, we call Salesforce
+through its record API. A sales user talks only to Salesforce; a portal user talks only
+to the portal. Neither user talks to the other system.
+
+**The boundary.** HTTPS over the public internet is the only path between the two
+systems. Each side keeps its own database; nothing is shared.
+
+**The interface each side exposes.**
+
+- Salesforce exposes the record API — the documented create and update operations. This
+  is the only thing we call, and the 100 req/s cap applies to it, retries included.
+- We expose one webhook endpoint. Webhooks arriving at it sit outside that cap.
+
+**One deployable, two processes.** A web process for the endpoint, and a worker.
+
+**What crosses the boundary between them is rows, not calls.** `inbound_events` is
+written by the endpoint and read by the worker. `outbound_queue` is written by the portal
+save path and read by the worker. There is no in-memory queue and no RPC between them.
+
+Why:
+
+- Pending calls have to survive our own restart, and a shared Postgres gives that
+  transactionally — the row that creates the work commits with the work itself.
+- Two services buy nothing at this volume and add a hop that would then have to be made
+  reliable.
+- One process cannot work either: the endpoint has to answer fast, while the worker sits
+  in rate-limited HTTP with backoff.
+- They scale differently. The endpoint is stateless and horizontal; the worker is
+  deliberately a single dispatcher, so coalescing holds.
+
+---
+
+## 3. The subproblems, in the order I would build them
+
 2. The ordering primitives: version counter, commit time, cross-system tiebreak.
 3. The merge rule, plus duplicate suppression on `eventId`.
 4. Loop suppression.
@@ -392,26 +437,11 @@ which is the opposite of where most people would start.
 
 ---
 
-## 5. The rule when both sides change the same record
-
-Each field resolves independently, and nothing ever writes a whole record.
-
-- Inside the portal, the per-field version counter decides.
-- Across systems, `edited_at` against `occurredAt` decides, inside the skew rule in 1.8.
-- Ties go to origin rank, then event id.
-
-Every losing value that was applied stays in `field_history` with its actor and its time.
-A rejected save was never applied, so it goes to the attempted-writes audit log instead
-(1.10).
-
-The brief's own case therefore holds by construction: city and phone are different rows
-and neither can touch the other. New phone, and Noida is still there.
 
 ---
 
-## 6. The data you store
+## 4. The data we store
 
-`record_fields` is the spine. Primary key `(record_id, field)`, holding:
 
 | column | purpose |
 |---|---|
@@ -431,7 +461,7 @@ The other tables:
 - Attempted-writes audit log — rejected saves, which were never applied and so get no
   `field_history` row (1.10).
 - **Dedupe key table** — `event_id` primary key plus `received_at`. Unpartitioned, kept
-  long. The duplicate guarantee in 7 lives on this table precisely because it never gets
+  long. The duplicate guarantee in 8 lives on this table precisely because it never gets
   partitioned: a unique index on a partitioned table has to include the partition key,
   which would reduce `ON CONFLICT (event_id)` to per-partition uniqueness.
 - **Event payload table** — partitioned by time, kept short. Split from the dedupe key
@@ -439,13 +469,101 @@ The other tables:
 - `outbound_queue` — durable pending work, coalesced by `(record_id, field)`, with
   inflight state and backoff.
 - `sent_values` — loop-suppression fingerprints (1.9).
-- Stub parent rows — id-only customers flagged incomplete (9).
+- Stub parent rows — id-only customers flagged incomplete (5.1).
 
 ---
 
-## 7. The rule for a duplicate webhook
 
-The endpoint stores the raw event and returns 200 **before** any processing:
+---
+
+## 5. The inbound path, from webhook to our database
+
+Assembled from the rules in 7 to 10; each step is decided there, this is the order they
+run in.
+
+1. **Accept and check, before anything is stored.** Signature first, then payload shape.
+   An unauthenticated endpoint is a public write path into our database, so this is a
+   security boundary rather than a detail of the path (3, item 5).
+2. **Claim the event.** `INSERT INTO inbound_events ... ON CONFLICT (event_id) DO
+   NOTHING`, then return 200 — before any processing. Zero rows inserted means a
+   duplicate: return 200 and stop (8).
+3. **The worker picks it up** on its next pass, selecting rows with `processed_at IS
+   NULL`.
+4. **Resolve, in one transaction** — claim, merge, history, and any corrective enqueue:
+   - Per field, never per record. The ordering tuple decides, not arrival order (7, 8).
+   - `occurredAt` against `edited_at`, inside the skew rule (1.8).
+   - If the contact's parent customer does not exist yet, create a stub (5.1).
+   - Write `record_fields` for anything that wins, and a `field_history` row for
+     everything, winners and losers alike.
+5. **Do not enqueue outbound.** A change whose origin is Salesforce never creates
+   outbound work (9). The corrective write in 1.6 is the single named exception.
+6. **Commit.** If the transaction rolls back, `processed_at` stays null and the worker
+   retries it. The recovery path is our worker, never Salesforce redelivery.
+
+### 5.1 A child arriving before its parent
+
+carrying just the id and flagged incomplete, and apply the contact's own fields normally
+— phone, email and city do not depend on the parent. When the customer webhook turns up
+it populates the stub through the same merge rule.
+
+Parking the whole event instead would block fields that have nothing to do with the
+missing row, and under an outage the parent might never arrive at all.
+
+---
+
+
+---
+
+## 6. The outbound path, from a portal edit to a Salesforce API call
+
+Assembled the same way: each step is decided elsewhere, this is the order.
+
+1. **The portal save.** The actor comes from the authenticated session, server side,
+   never from the payload. The optimistic check compares the per-field version the user
+   loaded; if it has moved, the save is rejected and the current value is shown (1.10).
+2. **Write, under a row lock.** Bump the per-field version, capture `clock_timestamp()`
+   as `edited_at`, update `record_fields`, append to `field_history`. A multi-field save
+   locks its field rows in sorted order.
+3. **Enqueue, in the same transaction.** Into `outbound_queue`, coalescing by
+   `(record_id, field)` against any row still pending — replacing its value rather than
+   adding a second row (1.10).
+4. **The dispatcher claims it.** A single dispatcher, so a newer pending row cannot be
+   sent while an older one for the same field is still inflight. The claim sets inflight
+   with a lease (`worker_id`, `started_at`).
+5. **Record the fingerprint before the call.** `record_id`, field and the normalised
+   value go to `sent_values`, so the echo can be recognised as ours (1.9).
+6. **Call Salesforce**, under the limiter at 80 req/s, retries counted against the same
+   budget (1.4).
+7. **Handle the outcome.** On a slow-down signal, back off and keep the work. On
+   sustained 5xx, the breaker opens and the drain rules in 10 take over. On 4xx, retry
+   with backoff to a dead-letter state.
+8. **The echo comes back** as a webhook and is suppressed (9).
+
+---
+
+## 7. The rule when both sides change the same record
+
+
+- Inside the portal, the per-field version counter decides.
+- Across systems, `edited_at` against `occurredAt` decides, inside the skew rule in 1.8.
+- Ties go to origin rank, then event id.
+
+Every losing value that was applied stays in `field_history` with its actor and its time.
+A rejected save was never applied, so it goes to the attempted-writes audit log instead
+(1.10).
+
+The brief's own case therefore holds by construction: city and phone are different rows
+and neither can touch the other. New phone, and Noida is still there.
+
+---
+
+
+---
+
+## 8. A duplicate webhook, and an older one arriving after a newer one
+
+### 8.1 A duplicate
+
 
 ```sql
 INSERT INTO inbound_events (...) VALUES (...) ON CONFLICT (event_id) DO NOTHING
@@ -464,9 +582,8 @@ make a loss permanent — the worst version of that bug.
 
 ---
 
-## 8. The rule for an older change arriving after a newer one
+### 8.2 An older change arriving after a newer one
 
-The older change never becomes current. The comparison is always against the stored
 value's **per-field** ordering tuple, never against arrival order.
 
 It still gets a `field_history` row with `applied = false`, so the earlier edit, who made
@@ -477,21 +594,11 @@ applies normally.
 
 ---
 
-## 9. A child arriving before its parent
-
-If a contact arrives before the customer it belongs to, we create a **stub customer row**
-carrying just the id and flagged incomplete, and apply the contact's own fields normally
-— phone, email and city do not depend on the parent. When the customer webhook turns up
-it populates the stub through the same merge rule.
-
-Parking the whole event instead would block fields that have nothing to do with the
-missing row, and under an outage the parent might never arrive at all.
 
 ---
 
-## 10. The rule that stops a loop
+## 9. The rule that stops a loop
 
-Three defences, in order:
 
 1. **Structural.** A change whose origin is Salesforce never enqueues outbound work. This
    kills the common case outright.
@@ -506,13 +613,15 @@ defences exist to stop a loop costing API budget, not to stop a runaway.
 
 ---
 
-## 11. The 6-hour Salesforce outage
 
-### What is on disk
+---
+
+## 10. The 6-hour Salesforce outage
+
 
 `outbound_queue` pending rows with their backoff, `sent_values`, and the stubs. All in
 Postgres, nothing in memory. Inflight rows whose **lease has expired** become verify rows
-on restart, with the three-case read-back from 4, item 8 — not a blind resend. The lease
+on restart, with the three-case read-back from 3, item 8 — not a blind resend. The lease
 is what lets a restarting node tell its own crashed rows from another node's live ones.
 
 Nothing inbound queues during the outage, because the webhooks never arrive at all. The
@@ -580,31 +689,11 @@ recoverable.
 
 ---
 
-## 12. Implementation notes carried from the database review
-
-Named rather than designed around, since code is optional:
-
-- `FOR NO KEY UPDATE` on the parent customer, not `FOR UPDATE`, so a customer save does
-  not block contact writes holding `FOR KEY SHARE`.
-- Stub creation by `INSERT ... ON CONFLICT (id) DO NOTHING`, then lock. Never
-  select-then-insert. The customer-arrives path upserts onto the stub.
-- No Salesforce calls inside the merge transaction, so the verify read-back runs outside
-  it.
-- Partial unique index on `(record_id, field) WHERE status = 'pending'` for coalescing.
-- A single dispatcher, so a newer pending row cannot be sent while an older one for the
-  same field is still inflight.
-- Inflight lease with `worker_id` and `started_at`, so a restart can tell its own crashed
-  rows from another node's live ones.
-- Salesforce ids normalised to 18 characters, so the 15-character form does not create a
-  second row and phantom stubs.
-- `attempts` and `next_attempt_at` with a dead-letter state, so a poison event is not
-  head-of-line retried forever.
 
 ---
 
-## 13. Three numbers I would watch
+## 11. Three numbers I would watch
 
-**1. Age of the oldest pending row in `outbound_queue`.** Depth hides a poisoned row
 sitting for hours; age does not. Warn at 60 seconds. Page the on-call engineer at 5
 minutes. Suppressed while the breaker is open, where the drain slope is watched instead.
 
@@ -625,3 +714,45 @@ different incidents.
 **A fourth, watched but not counted in the three: inbound webhook arrival rate hitting
 zero.** That failure mode is silence, and all three numbers above stay green straight
 through it.
+
+---
+
+## 12. What I am leaving out of this weekend's work
+
+Out of scope in the brief, and not attempted:
+
+- Deletes.
+- Salesforce login and authorisation screens.
+- Any visual user interface.
+- A second region.
+- A load test against real Salesforce.
+
+Out of scope by my own decision, stated rather than left silent:
+
+- **Day 0 load**, and any re-sync or reconciliation of the existing 5,000,000 records.
+- **Bulk jobs, imports and mass owner reassignment.** The rate estimate in 1.1
+  structurally cannot see them; they are open question 5, not a solved case.
+
+---
+
+## Appendix A. Implementation notes carried from the database review
+
+
+- `FOR NO KEY UPDATE` on the parent customer, not `FOR UPDATE`, so a customer save does
+  not block contact writes holding `FOR KEY SHARE`.
+- Stub creation by `INSERT ... ON CONFLICT (id) DO NOTHING`, then lock. Never
+  select-then-insert. The customer-arrives path upserts onto the stub.
+- No Salesforce calls inside the merge transaction, so the verify read-back runs outside
+  it.
+- Partial unique index on `(record_id, field) WHERE status = 'pending'` for coalescing.
+- A single dispatcher, so a newer pending row cannot be sent while an older one for the
+  same field is still inflight.
+- Inflight lease with `worker_id` and `started_at`, so a restart can tell its own crashed
+  rows from another node's live ones.
+- Salesforce ids normalised to 18 characters, so the 15-character form does not create a
+  second row and phantom stubs.
+- `attempts` and `next_attempt_at` with a dead-letter state, so a poison event is not
+  head-of-line retried forever.
+
+---
+

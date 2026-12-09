@@ -6,7 +6,7 @@
 
 ## Context
 
-The merge rule (design document §5) decides cross-system conflicts by comparing our
+The merge rule (design document §7) decides cross-system conflicts by comparing our
 Postgres commit time against Salesforce's `occurredAt`. Those are two clocks on two
 systems talking over the public internet, and the brief guarantees nothing about their
 agreement. This is the most load-bearing unresolved item in the design: it decides every
