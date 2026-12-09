@@ -83,7 +83,7 @@ version of ready.
 
 | | rule | § | why here |
 |---|---|---|---|
-| 1 | both sides change the same record | §7, §7.1 | the brief’s own case, and it establishes **per field, not per record** — which the other three sit on top of |
+| 1 | both sides change the same record | §7, §7.1 | the brief’s own case, and it establishes **per field, not per record** — which the ordering and loop rules both sit on top of |
 | 2 | older change after a newer one | §8.2 | the same comparison from a different angle |
 | 3 | duplicate webhook | §8.1 | cheapest of the four, lands in twenty seconds and buys time back |
 | 4 | the loop | §9 | self-contained, and the better ending |
@@ -110,6 +110,32 @@ neither can see the other. It is not defended against; it is structurally imposs
 **Close the minute on the hard case**, so nobody thinks I only answered the easy one: same
 field on both sides. One wins on the ordering tuple, and the loser stays in history with
 who set it and when.
+
+### Minute two — out of order
+
+**On the board.**
+
+```
+T1  sales sets phone = P1 in Salesforce,  occurredAt 11:30:04
+T2  sales sets phone = P2 in Salesforce,  occurredAt 11:30:09
+T3  P2 arrives first, then P1 arrives
+```
+
+**The failure, before the fix.** Apply in arrival order and the record ends on P1, the
+older value. The current value is wrong and nothing looks broken — no error, no alert,
+the system reports healthy.
+
+**The fix, one line.** The comparison is always against the stored field’s ordering tuple
+and never against arrival order, so P1 fails it and never becomes current.
+
+**What minute one did not show them.** Minute one was two changes both surviving as
+current. This is a change that *loses* and is still on record: P1 gets a `field_history`
+row with `applied = false`, so I know it happened, who made it and when, even though it
+never became the value. That is the brief’s own line — dropping that history counts as
+losing a change.
+
+Smaller second difference: minute one was cross-system, this one is one side on its own,
+which says ordering matters even when Salesforce is the only system in the picture.
 
 ---
 
