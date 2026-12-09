@@ -268,6 +268,15 @@ Salesforce; it echoes, and the loop rule suppresses it as our own. Without this 
 is not correct. That makes loop suppression a prerequisite for the snapshot policy rather
 than a later feature, and the build order reflects it.
 
+### 1.12 Webhook identity
+
+**Assumption: a redelivery reuses the same `eventId`.** If it does not, dedupe fails
+silently and we get a false history row.
+
+Second line of defence, if that assumption breaks: a content fingerprint over
+`recordId`, field, value and `occurredAt` inside a window. It is weaker, because
+identical edits collide, so it stays a second line and not the primary.
+
 ---
 
 ## 2. Open questions
@@ -285,6 +294,7 @@ Ranked on mitigability: I can design around bulk jobs, I can't recover missing d
 5. **Does the client want rejection or last-write-wins when two portal users collide on a
    field?** Rejection is the default chosen here; the mechanism supports either — see
    1.10.
+6. **Does a Salesforce redelivery reuse the `eventId`?** See 1.12.
 
 ---
 
@@ -301,11 +311,14 @@ Ranked on mitigability: I can design around bulk jobs, I can't recover missing d
 2. The ordering primitives: version counter, commit time, cross-system tiebreak.
 3. The merge rule, plus duplicate suppression on `eventId`.
 4. Loop suppression.
-5. The inbound path.
-6. The outbound path: durable queue, rate limiter.
-7. Crash and restart semantics.
-8. Outage drain and backoff.
-9. Observability.
+5. Webhook verification: signature, then payload shape. Both before anything is stored.
+6. The inbound path.
+7. The outbound path: durable queue — durable from the start, not retrofitted — and rate
+   limiter.
+8. Inflight ambiguity: a call that was in flight when we crashed, where we do not know
+   whether Salesforce applied it.
+9. Outage drain and backoff.
+10. Observability.
 
 **Why that order.**
 
@@ -315,9 +328,29 @@ above it gets rebuilt, and lost history is unrecoverable.
 4 comes before any outbound traffic exists, for two reasons: a loop is self-amplifying,
 and the snapshot policy in 1.6 depends on it (1.11).
 
-5 to 8 are mechanism. They cannot be built before correctness is defined.
+5 sits ahead of the inbound path because it is a security boundary, not a detail of it.
+An unauthenticated endpoint is a public write path into our database.
 
-9 is last. You cannot instrument decisions that do not exist yet.
+6 to 9 are mechanism. They cannot be built before correctness is defined.
+
+10 is last. You cannot instrument decisions that do not exist yet.
 
 Worth saying plainly: throughput is the least risky part of this problem at 78× headroom,
 which is the opposite of where most people would start.
+
+---
+
+## 5. The rule when both sides change the same record
+
+Each field resolves independently, and nothing ever writes a whole record.
+
+- Inside the portal, the version counter decides.
+- Across systems, commit time against `occurredAt` decides.
+- Ties go to origin rank, then event id.
+
+Every losing value that was applied stays in `field_history` with its actor and its time.
+A rejected save was never applied, so it goes to the attempted-writes audit log instead
+(1.10).
+
+The brief's own case therefore holds by construction: city and phone are different rows
+and neither can touch the other. New phone, and Noida is still there.
