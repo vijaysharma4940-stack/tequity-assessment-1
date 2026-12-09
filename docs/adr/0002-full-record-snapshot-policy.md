@@ -55,3 +55,10 @@ loser to Salesforce.
 
 A row that is already inflight cannot be unsent. It is allowed to finish, and the winning
 value is enqueued behind it, so both sides still converge.
+
+## Dependency
+
+The corrective write enqueued behind an inflight call is a value we learned from
+Salesforce, written back to Salesforce. It echoes. That echo is suppressed by the loop
+rule, which makes loop suppression a prerequisite for this ADR being correct at all, not
+a later feature. The build order in the design document reflects that.

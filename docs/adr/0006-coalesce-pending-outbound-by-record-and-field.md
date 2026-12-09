@@ -36,3 +36,10 @@ adding a second row.
 
 ### Risks
 - TBD — not stated in the interview.
+
+## Addendum — coalescing only reaches pending rows
+
+If the first call is already inflight when the second edit arrives, coalescing cannot
+reach it. The second queues behind it, Salesforce sees the older value transiently and
+then converges. One extra call, the same unsendable-call problem as ADR-0002, and the
+same answer.

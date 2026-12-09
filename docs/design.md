@@ -100,6 +100,9 @@ sustained outbound  2.5821 × 0.2381 = 0.61 edits/s
 burst outbound      4.3035 × 0.2381 = 1.02 edits/s
 ```
 
+Coalescing (1.10) means these are upper bounds, not estimates: two edits to the same
+field inside the queue become one call.
+
 ### 1.4 Send budget: 80 requests per second
 
 The cap is 100 req/s. I run at 80 and leave 20% of slack, for three reasons:
@@ -234,6 +237,12 @@ The guard only works portal against portal, where we hold the version. Portal ag
 Salesforce cannot be guarded the same way, because we may not know about the Salesforce
 edit yet.
 
+Two kinds of losing, named deliberately, because they are different facts:
+
+- **Superseded** means applied and then beaten. It gets a `field_history` row.
+- **Rejected** means refused and never applied. It gets no `field_history` row; it goes
+  to a separate audit log of attempted writes.
+
 See [ADR-0005](adr/0005-optimistic-concurrency-on-portal-saves.md).
 
 **What we send Salesforce.** We coalesce. Enqueueing a field that already has a pending
@@ -241,7 +250,23 @@ row replaces that row's value instead of adding a second one. One API call inste
 two, and Salesforce never sees the transient older value. Our own history still carries
 both edits and both actors, which is what the brief actually requires.
 
+Coalescing only reaches pending rows. If the first call is already inflight when the
+second edit arrives, the second queues behind it, Salesforce sees the older value
+transiently and then converges. One extra call, and the same unsendable-call problem as
+1.6.
+
 See [ADR-0006](adr/0006-coalesce-pending-outbound-by-record-and-field.md).
+
+### 1.11 How our own writes are recognised
+
+**Assumption: a webhook describing a change we made comes back tagged with the
+integration user.** The brief does not say what `changedBy` carries for a change made
+through the record API, so this is assumed, not given.
+
+It is load-bearing. The corrective write in 1.6 sends Salesforce a value we learned from
+Salesforce; it echoes, and the loop rule suppresses it as our own. Without this tag, 1.6
+is not correct. That makes loop suppression a prerequisite for the snapshot policy rather
+than a later feature, and the build order reflects it.
 
 ---
 
@@ -251,11 +276,13 @@ Ranked on mitigability: I can design around bulk jobs, I can't recover missing d
 
 1. **Can we ask Salesforce for the records that changed during the outage window?** The
    whole of 1.7 turns on the answer, and missing data cannot be recovered after the fact.
-2. **Bulk jobs, imports, and mass owner reassignment.** The brief never mentions them and
+2. **What does a webhook carry for `changedBy` when the change came from our own API
+   call?** Loop suppression and the snapshot policy both depend on the answer — see 1.11.
+3. **Bulk jobs, imports, and mass owner reassignment.** The brief never mentions them and
    they would break the whole rate estimate.
-3. **If webhooks carry full records, are per-field modified timestamps available?**
+4. **If webhooks carry full records, are per-field modified timestamps available?**
    Without them the brief's own history requirement cannot be met — see 1.6.
-4. **Does the client want rejection or last-write-wins when two portal users collide on a
+5. **Does the client want rejection or last-write-wins when two portal users collide on a
    field?** Rejection is the default chosen here; the mechanism supports either — see
    1.10.
 
@@ -265,3 +292,32 @@ Ranked on mitigability: I can design around bulk jobs, I can't recover missing d
 
 - Day 0 load, and any re-sync or reconciliation of the existing 5,000,000 records. Stated
   explicitly rather than left silent.
+
+---
+
+## 4. The subproblems, in the order I would build them
+
+1. Record identity, and the per-field model with provenance and append-only history.
+2. The ordering primitives: version counter, commit time, cross-system tiebreak.
+3. The merge rule, plus duplicate suppression on `eventId`.
+4. Loop suppression.
+5. The inbound path.
+6. The outbound path: durable queue, rate limiter.
+7. Crash and restart semantics.
+8. Outage drain and backoff.
+9. Observability.
+
+**Why that order.**
+
+1 to 4 are one coupled set that defines correctness. Get any of them wrong and everything
+above it gets rebuilt, and lost history is unrecoverable.
+
+4 comes before any outbound traffic exists, for two reasons: a loop is self-amplifying,
+and the snapshot policy in 1.6 depends on it (1.11).
+
+5 to 8 are mechanism. They cannot be built before correctness is defined.
+
+9 is last. You cannot instrument decisions that do not exist yet.
+
+Worth saying plainly: throughput is the least risky part of this problem at 78× headroom,
+which is the opposite of where most people would start.

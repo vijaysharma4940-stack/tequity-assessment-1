@@ -38,9 +38,11 @@ comparable to `occurredAt`. Cross-system ties fall to origin rank, then event id
 ### Negative
 - A row lock per record serialises every write to that record. Two users on the same
   record queue behind each other, and a slow transaction blocks it.
-- At 1.02 edits/s outbound across 5,000,000 records, collisions are rare, and the counter
-  is per record so there is no global bottleneck. A bulk job hammering one record would
-  feel it.
+- In this model the lock costs effectively nothing: at 1.02 edits/s outbound across
+  5,000,000 records collisions are rare, and the counter is per record so there is no
+  global bottleneck. The only thing that would change that is a single hot record under
+  repeated writes, which nothing in these assumptions produces. Mass reassignment and
+  imports are throughput pressure, not lock contention.
 
 ### Risks
 - The commit timestamp is compared against a Salesforce clock. Clock agreement between
