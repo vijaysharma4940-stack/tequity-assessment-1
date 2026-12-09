@@ -6,6 +6,7 @@ Design submission. The brief is [`Round1-Problem Statement.html`](Round1-Problem
 |---|---|
 | [docs/design.md](docs/design.md) | the design document, in the order the brief prescribes — assumptions and open questions, systems, subproblems, data, the two paths, the four rules, the outage, what I watch, what I left out |
 | [docs/adr/](docs/adr/) | seven decision records for the choices that are hard to reverse, with the alternatives and the consequences, not just the outcome |
+| [docs/diagram.md](docs/diagram.md) | the systems and the boundary, drawn — mermaid source and [an SVG](docs/diagram.svg) |
 | [docs/walkthrough.md](docs/walkthrough.md) | running order and time budget for the 10-minute walkthrough |
 | [docs/chats/](docs/chats/) | the full AI chat history, unedited, with the raw session logs and the script that renders them |
 
