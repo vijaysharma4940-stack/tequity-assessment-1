@@ -175,14 +175,23 @@ Every cycle spends API budget.
 enqueues outbound. That is not a check, it is the absence of a code path, so it does not
 depend on recognising anything: no tag, no fingerprint, no window.
 
-**Why the other two cannot carry it.** They are recognition heuristics resting on
-assumptions the brief never gave me. Layer 2 needs Salesforce to stamp `changedBy` with my
-integration user on API writes. Layer 3 needs the echoed value to match exactly what I
+**Layer 1 is not absolute, and the clause goes in** — anyone who has read §5 step 5 pushes
+here. It covers everything except the two places I deliberately break it: the corrective
+write after an inflight call, and a resend from a verify row. In both, the value I send is
+not one I already hold.
+
+**Layers 2 and 3 exist for exactly those two paths**, where neither layer 1 nor
+value-equality applies. They cannot carry the general case — they are recognition
+heuristics resting on assumptions the brief never gave me. Layer 2 needs Salesforce to
+stamp `changedBy` with my integration user on API writes. Layer 3 needs the echoed value to match exactly what I
 sent — Salesforce may normalise it — and it expires after 5 minutes anyway.
 
 **The backstop.** If all three miss, it still cannot run away: the echo carries a value I
 already hold, so the merge is a no-op — nothing changes, nothing is enqueued, and it
-terminates on the second pass.
+terminates on the second pass. The echo’s tuple is **strictly newer**, not older; it is
+value-equality that stops the loop, not ordering. The same no-op is what protects
+attribution — an equal value leaves `actor` and `origin` untouched — so that job belongs to
+value-equality, not to layers 2 and 3.
 
 **Closing the beat.** Three of the four rules make the failure *structurally impossible*
 rather than detected — per-field rows, a primary key, and a missing code path. Out of
@@ -192,7 +201,29 @@ order is the one that is genuinely a rule.
 
 ## Beat 4 — The arithmetic (2:00)
 
-_Not yet interviewed._
+**The division that changed a decision.** — *45 seconds*
+
+```
+13,280 ÷ 300 = 44.27 req/s
+```
+
+Per-row backoff at a 5-minute ceiling, during the outage, spends 44 requests a second —
+over half my budget — on calls that cannot succeed. That number killed per-row backoff and
+replaced it with a circuit breaker probing every 10 seconds. It is the only arithmetic in
+the document that changed a mechanism instead of describing one.
+
+**Then the drain the brief actually asked for.**
+
+```
+13,280 ÷ 75.4 = 176 s = 2.9 minutes
+```
+
+**Then what does not drain.** — *20 seconds*
+
+Up to 42,494 Salesforce edits at sustained peak. No mechanism, only the named gap.
+
+**Close on the sensitivity.** At 10× my assumed rate it is still 10 minutes — so none of
+this rests on the number I picked.
 
 ---
 
