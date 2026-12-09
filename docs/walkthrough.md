@@ -36,9 +36,9 @@ the answer goes the other way.
 
 | # | question | if the answer goes the other way |
 |---|---|---|
-| 1 | Can we ask Salesforce what changed during the outage window? | Yes, and recovery gets a reconciliation sweep and the gap closes in minutes; no, and those Salesforce edits are permanently missing — and the client hears that from me rather than finding it later. |
+| 1 | Can we ask Salesforce what changed during the outage window? | Yes, and recovery gets a reconciliation sweep and the gap closes in minutes; no, and up to 42,494 Salesforce edits at sustained peak (14,164 at the business-hours mean) are permanently missing, and the client hears that from me rather than finding it later. |
 | 2 | Do we get a read API at all? | The brief grants create and update only, and three things lean on reads — the verify read-back, the breaker probe, the sweep. If it is create and update only, verify stops being an observation and becomes a policy guess. |
-| 3 | Do bulk jobs exist — imports, mass owner reassignment? | If they do, the headroom figure is fiction, because the whole estimate is built on humans typing; bulk needs a separate path with its own budget. |
+| 3 | Do bulk jobs exist — imports, mass owner reassignment? | If they do, the 78× headroom is fiction, because the whole estimate is built on humans typing; bulk needs a separate path with its own budget. |
 
 **A fourth, named only if they are still with me.** Whether `occurredAt` is edit time or
 emit time — that is what the 2-second skew bound is calibrated against.
@@ -47,7 +47,27 @@ emit time — that is what the 2-second skew bound is calibrated against.
 
 ## Beat 2 — The diagram: who calls whom (1:30)
 
-_Not yet interviewed._
+**Boxes.** Sales user into Salesforce, which has its own database. Finance and CS users
+into the portal — one deployable, two processes, web and worker, over one Postgres. The
+public internet across the middle: HTTPS only, nothing else crosses.
+
+**Arrows.**
+
+| | arrow |
+|---|---|
+| a | Salesforce → my webhook endpoint |
+| b | my worker → their record API, create and update only |
+| | *internal:* endpoint writes `inbound_events`; a portal save writes `record_fields` and `outbound_queue` in the same transaction; the worker reads both |
+
+**The arrow I spend extra time on is the internal one** — Postgres sitting between the web
+process and the worker. The brief asks that question directly, one service or two and what
+crosses the boundary, and the answer is **rows, not calls**, which is also why pending work
+surviving a restart costs me nothing. No other beat touches it: beat 3 is the rules and
+beat 4 is the arithmetic.
+
+**While the diagram is still up, name the asymmetry.** Inbound webhooks are uncapped and
+unreliable; outbound calls are capped and durable. That is a picture fact rather than a
+rule, and it sets up beat 4.
 
 ---
 
