@@ -48,6 +48,8 @@ board.
 
 ## Beat 2 — The diagram: who calls whom (1:30)
 
+**The picture to put up: [docs/diagram.md](diagram.md)** ([svg](diagram.svg)).
+
 **Boxes.** Sales user into Salesforce, which has its own database. Finance and CS users
 into the portal — one deployable, two processes, web and worker, over one Postgres. The
 public internet across the middle: HTTPS only, nothing else crosses.

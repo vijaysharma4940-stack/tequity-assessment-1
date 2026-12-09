@@ -454,6 +454,8 @@ instead — a materially worse design, which is why this is listed as an open qu
 
 ## 2. The systems, who calls whom, and the boundary
 
+**Diagram: [docs/diagram.md](diagram.md)** — the boxes and arrows below, drawn.
+
 Three parties matter.
 
 | party | owns | users |
