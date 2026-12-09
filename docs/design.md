@@ -206,20 +206,32 @@ See [ADR-0001](adr/0001-no-salesforce-replay-api.md).
 
 Two jobs, so two fields.
 
-**Portal against portal.** A per-record version counter, incremented under a row lock in
-the write transaction. Same-tick saves serialise, so there is no tie to break.
+**Portal against portal.** A **per-field** version counter, incremented under a row lock
+in the write transaction. Same-tick saves serialise, so there is no tie to break. The
+counter is per field because the optimistic check in 1.10 is per field: an inbound
+Salesforce edit bumps that field's version, so a Salesforce phone edit no longer rejects
+a portal city save. A multi-field save locks its field rows in sorted order, which also
+fixes the deadlock ordering.
 
-**Portal against Salesforce.** The Postgres commit timestamp — the only thing comparable
-to `occurredAt`. Not the client clock, and not the time the form was opened.
+**Portal against Salesforce.** Postgres has no commit timestamp we can use —
+`now()` and `transaction_timestamp()` are transaction *start* time, and
+`pg_xact_commit_timestamp` is only readable after commit, too late to store on the row.
+So: `clock_timestamp()`, captured immediately after the row lock is acquired and stored
+as `edited_at`. It is wall-clock and it can step backwards, which is exactly why portal
+against portal uses the counter and not the clock. The timestamp is only used for the
+cross-system comparison, where there is no alternative.
+
+Not the client clock, and not the time the form was opened.
 
 **Cross-system ties** fall to origin rank, then event id.
 
-**Clock skew.** Commit time and `occurredAt` are two clocks on two systems. Assuming a
-bounded skew of 2 seconds with NTP on both sides: if the gap is wider than 2 seconds the
-timestamps decide; if it falls inside 2 seconds the order cannot honestly be determined,
-so it falls to the deterministic tiebreak and the history row is marked **tiebreak
-decided** rather than **time decided**. Arbitrary, but deterministic, and both sides land
-the same way. See [ADR-0007](adr/0007-bounded-clock-skew.md).
+**Clock skew.** `edited_at` and `occurredAt` are two wall clocks on two systems. Assuming a
+bounded skew of 2 seconds, with NTP **slewing rather than stepping** on both sides: if the
+gap is wider than 2 seconds the timestamps decide; if it falls inside 2 seconds the order
+cannot honestly be determined, so it falls to the deterministic tiebreak and the history
+row is marked **tiebreak decided** rather than **time decided**. Arbitrary, but
+deterministic, and both sides land the same way. See
+[ADR-0007](adr/0007-bounded-clock-skew.md).
 
 **Assumption: `occurredAt` is edit time, not emit time.** If it is emit time the lag is
 one-directional — Salesforce edits look newer than they actually are — and the 2-second
@@ -232,6 +244,13 @@ See [ADR-0003](adr/0003-per-record-version-counter.md).
 
 Five minutes. The same constant as loop suppression, defined once rather than twice:
 longer than the worst write-to-echo gap, short enough not to swallow real changes.
+
+The fingerprint matched inside that window is compared on a **normalised** form —
+trimmed, email lowercased, phone in E.164, picklists canonical — because Salesforce
+normalises values and a raw comparison would silently miss our own echo.
+
+The fingerprint is **single use**: our own echo consumes the entry. A genuine later
+change to that same value is therefore not swallowed, which closes the A → B → A case.
 
 See [ADR-0004](adr/0004-five-minute-recently-sent-window.md).
 
@@ -377,8 +396,8 @@ which is the opposite of where most people would start.
 
 Each field resolves independently, and nothing ever writes a whole record.
 
-- Inside the portal, the version counter decides.
-- Across systems, commit time against `occurredAt` decides.
+- Inside the portal, the per-field version counter decides.
+- Across systems, `edited_at` against `occurredAt` decides, inside the skew rule in 1.8.
 - Ties go to origin rank, then event id.
 
 Every losing value that was applied stays in `field_history` with its actor and its time.
@@ -389,6 +408,42 @@ The brief's own case therefore holds by construction: city and phone are differe
 and neither can touch the other. New phone, and Noida is still there.
 
 ---
+
+## 6. The data you store
+
+`record_fields` is the spine. Primary key `(record_id, field)`, holding:
+
+| column | purpose |
+|---|---|
+| `value` | the current value of that field |
+| `version` | the per-field counter (1.8), what the optimistic check compares |
+| `edited_at` | `clock_timestamp()` captured after the row lock (1.8) |
+| `origin` | which system the current value came from |
+| `actor` | who set it |
+| `source_event_id` | the event that produced it, where there was one |
+
+Everything else in this design hangs off that one row.
+
+The other tables:
+
+- `field_history` — append-only. Every superseded value with its actor, its time, and
+  whether it was applied.
+- Attempted-writes audit log — rejected saves, which were never applied and so get no
+  `field_history` row (1.10).
+- **Dedupe key table** — `event_id` primary key plus `received_at`. Unpartitioned, kept
+  long. The duplicate guarantee in 7 lives on this table precisely because it never gets
+  partitioned: a unique index on a partitioned table has to include the partition key,
+  which would reduce `ON CONFLICT (event_id)` to per-partition uniqueness.
+- **Event payload table** — partitioned by time, kept short. Split from the dedupe key
+  for exactly that reason.
+- `outbound_queue` — durable pending work, coalesced by `(record_id, field)`, with
+  inflight state and backoff.
+- `sent_values` — loop-suppression fingerprints (1.9).
+- Stub parent rows — id-only customers flagged incomplete (9).
+
+---
+
+## 7. The rule for a duplicate webhook
 
 The endpoint stores the raw event and returns 200 **before** any processing:
 
@@ -409,7 +464,7 @@ make a loss permanent — the worst version of that bug.
 
 ---
 
-## 7. The rule for an older change arriving after a newer one
+## 8. The rule for an older change arriving after a newer one
 
 The older change never becomes current. The comparison is always against the stored
 value's **per-field** ordering tuple, never against arrival order.
@@ -422,7 +477,7 @@ applies normally.
 
 ---
 
-## 8. A child arriving before its parent
+## 9. A child arriving before its parent
 
 If a contact arrives before the customer it belongs to, we create a **stub customer row**
 carrying just the id and flagged incomplete, and apply the contact's own fields normally
@@ -434,16 +489,94 @@ missing row, and under an outage the parent might never arrive at all.
 
 ---
 
-## 9. The rule that stops a loop
+## 10. The rule that stops a loop
 
 Three defences, in order:
 
 1. **Structural.** A change whose origin is Salesforce never enqueues outbound work. This
    kills the common case outright.
 2. **By actor.** The echo arrives with `changedBy` set to the integration user (1.11).
-3. **By fingerprint**, if that tag is not there: `recordId`, field and value are written
-   to `sent_values` before the call, and matched inside the 5-minute window (1.9).
+3. **By fingerprint**, if that tag is not there: `record_id`, field and normalised value
+   are written to `sent_values` before the call, and matched inside the 5-minute window
+   (1.9). The entry is single use — our own echo consumes it.
 
 If all three miss, it still cannot run away. The echo carries a value we already hold,
 with an equal or older tuple, so nothing changes and nothing is enqueued. The three
 defences exist to stop a loop costing API budget, not to stop a runaway.
+
+---
+
+## 11. The 6-hour Salesforce outage
+
+### What is on disk
+
+`outbound_queue` pending rows with their backoff, `sent_values`, and the stubs. All in
+Postgres, nothing in memory. Inflight rows sweep back to pending on restart.
+
+### Why per-row backoff is the wrong mechanism here
+
+Per-row backoff with a 5-minute ceiling, applied to a backlog of 13,280 rows:
+
+```
+13,280 rows ÷ 300 s = 44.27 req/s
+```
+
+That is over half the 80 req/s budget spent on retries that cannot succeed, for six
+hours, achieving nothing. So: a **circuit breaker** instead. One probe, resume on
+success.
+
+### The arithmetic
+
+Worst case, an outage landing at month end, so the sustained peak applies.
+
+```
+backlog         2.5821 × 0.2381 × 21,600 = 13,279.6 calls
+```
+
+Draining it:
+
+```
+send budget                                 80 req/s
+5% fail and retry, so effective             80 × 0.95 = 76 req/s
+minus portal edits still arriving           76 − 0.6148 = 75.385 req/s net
+drain                 13,279.6 ÷ 75.385 = 176.16 s = 2.936 minutes
+```
+
+Naive, ignoring failures and new arrivals:
+
+```
+13,279.6 ÷ 80 = 166.0 s = 2.767 minutes
+```
+
+Coalescing (1.10) makes 13,280 an upper bound, not an estimate.
+
+### What does not drain
+
+```
+2.5821 × 0.7619 × 21,600 = 42,493.9 Salesforce edits
+```
+
+Those we never hear about at all (1.7). The drain is minutes; the loss is not
+recoverable.
+
+---
+
+## 12. Implementation notes carried from the database review
+
+Named rather than designed around, since code is optional:
+
+- `FOR NO KEY UPDATE` on the parent customer, not `FOR UPDATE`, so a customer save does
+  not block contact writes holding `FOR KEY SHARE`.
+- Stub creation by `INSERT ... ON CONFLICT (id) DO NOTHING`, then lock. Never
+  select-then-insert. The customer-arrives path upserts onto the stub.
+- No Salesforce calls inside the merge transaction, so the verify read-back runs outside
+  it.
+- Partial unique index on `(record_id, field) WHERE status = 'pending'` for coalescing.
+- A single dispatcher, so a newer pending row cannot be sent while an older one for the
+  same field is still inflight.
+- Inflight lease with `worker_id` and `started_at`, so a restart can tell its own crashed
+  rows from another node's live ones.
+- Salesforce ids normalised to 18 characters, so the 15-character form does not create a
+  second row and phantom stubs.
+- `attempts` and `next_attempt_at` with a dead-letter state, so a poison event is not
+  head-of-line retried forever.

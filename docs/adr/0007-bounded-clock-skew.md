@@ -44,3 +44,10 @@ Assume a bounded clock skew of 2 seconds, with NTP on both sides.
 ### Risks
 - The 2-second bound is an assumption the brief never gave. What skew the client can
   actually guarantee between the two systems is recorded as an open question.
+
+## Amendment, 2026-12-09
+
+The value compared against `occurredAt` is `edited_at`, a `clock_timestamp()` captured
+after the row lock — not a commit timestamp, which Postgres cannot give us in-transaction.
+The 2-second bound therefore assumes NTP configured to **slew rather than step**, since a
+stepping correction would move the clock further than the bound in one jump.

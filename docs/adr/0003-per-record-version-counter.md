@@ -12,11 +12,13 @@ two jobs, not one: portal against portal, and portal against Salesforce.
 
 ## Decision
 
-Portal against portal is decided by a per-record version counter, incremented under a row
-lock in the write transaction, so same-tick saves serialise and there is no tie.
+Portal against portal is decided by a per-field version counter, incremented under a row
+lock in the write transaction, so same-tick saves serialise and there is no tie. It is
+per field because the optimistic check in ADR-0005 is per field.
 
-Portal against Salesforce is decided by the Postgres commit timestamp, the only thing
-comparable to `occurredAt`. Cross-system ties fall to origin rank, then event id.
+Portal against Salesforce is decided by `edited_at`, a `clock_timestamp()` captured after
+the row lock. Postgres has no usable commit timestamp. Cross-system ties fall to origin
+rank, then event id.
 
 ## Alternatives Considered
 
@@ -50,3 +52,20 @@ comparable to `occurredAt`. Cross-system ties fall to origin rank, then event id
   2 seconds, below which the deterministic tiebreak decides.
 - `eventId` is used as a tiebreak. Whether it is monotonic or comparable is not given by
   the brief. TBD — not addressed in the interview.
+
+## Amendment, 2026-12-09
+
+Two corrections from the database review:
+
+- **The counter is per field, not per record.** A per-record counter makes two users
+  editing different fields reject each other, and lets an unrelated inbound Salesforce
+  edit reject a portal save.
+- **There is no usable Postgres commit timestamp.** `now()` and `transaction_timestamp()`
+  are transaction start time; `pg_xact_commit_timestamp` is only readable after commit,
+  too late to store on the row. The value stored is `clock_timestamp()` captured
+  immediately after the row lock, as `edited_at`. It is wall-clock and can step
+  backwards, which is why portal-against-portal ordering uses the counter and never the
+  clock.
+
+A multi-field save locks its field rows in sorted order, which fixes the deadlock
+ordering the review raised.
