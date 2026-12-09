@@ -158,6 +158,36 @@ strength of the constraint is what makes a partial commit unrecoverable.
 idempotent anyway: a reprocessed event finds its own value already current with an equal
 tuple and changes nothing.
 
+### Minute four — the loop (1:40, bought back from minute three)
+
+**On the board.**
+
+```
+T1  finance sets phone = P in the portal
+T2  I call Salesforce with P
+T3  Salesforce emits a webhook for my own write, phone = P
+T4  I treat it as a new edit and call Salesforce again, which emits again
+```
+
+Every cycle spends API budget.
+
+**The layer that actually stops it is layer 1** — a change whose origin is Salesforce never
+enqueues outbound. That is not a check, it is the absence of a code path, so it does not
+depend on recognising anything: no tag, no fingerprint, no window.
+
+**Why the other two cannot carry it.** They are recognition heuristics resting on
+assumptions the brief never gave me. Layer 2 needs Salesforce to stamp `changedBy` with my
+integration user on API writes. Layer 3 needs the echoed value to match exactly what I
+sent — Salesforce may normalise it — and it expires after 5 minutes anyway.
+
+**The backstop.** If all three miss, it still cannot run away: the echo carries a value I
+already hold, so the merge is a no-op — nothing changes, nothing is enqueued, and it
+terminates on the second pass.
+
+**Closing the beat.** Three of the four rules make the failure *structurally impossible*
+rather than detected — per-field rows, a primary key, and a missing code path. Out of
+order is the one that is genuinely a rule.
+
 ---
 
 ## Beat 4 — The arithmetic (2:00)
