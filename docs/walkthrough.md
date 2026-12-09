@@ -40,8 +40,9 @@ the answer goes the other way.
 | 2 | Do we get a read API at all? | The brief grants create and update only, and three things lean on reads — the verify read-back, the breaker probe, the sweep. If it is create and update only, verify stops being an observation and becomes a policy guess. |
 | 3 | Do bulk jobs exist — imports, mass owner reassignment? | If they do, the 78× headroom is fiction, because the whole estimate is built on humans typing; bulk needs a separate path with its own budget. |
 
-**A fourth, named only if they are still with me.** Whether `occurredAt` is edit time or
-emit time — that is what the 2-second skew bound is calibrated against.
+There is a fourth — whether `occurredAt` is edit time or emit time — but it is **not named
+here**. It lands in minute two of beat 3, where the mechanism that depends on it is on the
+board.
 
 ---
 
@@ -136,6 +137,26 @@ losing a change.
 
 Smaller second difference: minute one was cross-system, this one is one side on its own,
 which says ordering matters even when Salesforce is the only system in the picture.
+
+**The fourth open question lands here.** If `occurredAt` is emit time rather than edit
+time, P2 — emitted first — carries the earlier stamp, the tuple picks P1, and this board
+produces the failure it was drawn to prevent. Stronger here than in beat 1, because they
+have just watched the mechanism that depends on it.
+
+### Minute three — the duplicate webhook (20 seconds)
+
+**The sentence worth saying is not the dedupe, it is the consequence of it.** The rule is
+a primary key — `ON CONFLICT (event_id) DO NOTHING` — so there is no check-then-insert
+race: the database rejects the second copy before any of my code runs.
+
+**But because a duplicate can never get a second chance**, the claim, the merge and the
+history write have to be one transaction. If they are not, a crash between them loses the
+change permanently, and it is my own dedupe that guarantees it cannot be recovered. The
+strength of the constraint is what makes a partial commit unrecoverable.
+
+**If two seconds are left.** Dedupe is the first line, not the only one. The merge rule is
+idempotent anyway: a reprocessed event finds its own value already current with an equal
+tuple and changes nothing.
 
 ---
 
