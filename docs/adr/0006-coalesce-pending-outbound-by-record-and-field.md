@@ -18,7 +18,7 @@ adding a second row.
 ## Alternatives Considered
 
 ### Alternative 1: Queue every edit as its own outbound row
-- **Pros**: TBD — not stated in the interview.
+- **Pros**: TBD — not weighed; recorded as unexamined rather than filled in afterwards.
 - **Cons**: Two API calls instead of one, and Salesforce sees the transient older value.
 - **Why not**: Both of those costs are avoidable and neither buys anything the brief asks
   for.
@@ -32,10 +32,10 @@ adding a second row.
   actually requires.
 
 ### Negative
-- TBD — not stated in the interview.
+- TBD — not weighed; recorded as unexamined rather than filled in afterwards.
 
 ### Risks
-- TBD — not stated in the interview.
+- TBD — not weighed; recorded as unexamined rather than filled in afterwards.
 
 ## Addendum — coalescing only reaches pending rows
 

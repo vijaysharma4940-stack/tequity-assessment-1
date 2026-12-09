@@ -11,13 +11,16 @@ wins; it does not decide what the losing user experiences. The brief asks both.
 
 ## Decision
 
-The save carries the field version the user loaded. If it has moved, the save is rejected
-and the user is shown the current value.
+The save carries the field version the user loaded, and is rejected **only when another
+portal edit moved that field**. If the version moved because an inbound Salesforce edit
+bumped it, the save is not rejected — it falls through to the merge rule, where the newer
+timestamp can still win. When the rejection does fire, the user is shown the current
+value.
 
 ## Alternatives Considered
 
 ### Alternative 1: Last write wins, silently
-- **Pros**: TBD — not stated in the interview.
+- **Pros**: TBD — not weighed; recorded as unexamined rather than filled in afterwards.
 - **Cons**: The losing user's edit is silently eaten.
 - **Why not**: For a finance portal correcting billing data, a silent overwrite is the
   wrong default.
@@ -30,11 +33,13 @@ and the user is shown the current value.
   check and simply stop rejecting.
 
 ### Negative
-- TBD — not stated in the interview.
+- TBD — not weighed; recorded as unexamined rather than filled in afterwards.
 
 ### Risks
-- The guard only works portal against portal, where we hold the version. Portal against
-  Salesforce cannot be guarded the same way, because we may not know about the Salesforce
-  edit yet.
+- The guard is portal against portal by construction, because it is the portal version we
+  hold. Portal against
+  Salesforce is not guarded this way — it is merged, not refused. Scoping
+  it any wider would let a Salesforce edit refuse a newer finance correction, and the
+  merge rule that exists to arbitrate that would never run.
 - This is a product decision and needs the client's confirmation. Recorded as open
   question 8.

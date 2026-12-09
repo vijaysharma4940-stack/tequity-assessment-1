@@ -17,8 +17,8 @@ Assume we cannot ask Salesforce what changed during the window.
 ## Alternatives Considered
 
 ### Alternative 1: Assume the replay query exists
-- **Pros**: TBD — not stated in the interview.
-- **Cons**: TBD — not stated in the interview.
+- **Pros**: TBD — not weighed; recorded as unexamined rather than filled in afterwards.
+- **Cons**: TBD — not weighed; recorded as unexamined rather than filled in afterwards.
 - **Why not**: Assuming no keeps the design correct if the answer turns out to be yes.
   The reverse is not true.
 

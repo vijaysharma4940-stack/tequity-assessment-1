@@ -7,18 +7,18 @@
 ## Context
 
 The merge rule (design document §7) decides cross-system conflicts by comparing our
-Postgres commit time against Salesforce's `occurredAt`. Those are two clocks on two
-systems talking over the public internet, and the brief guarantees nothing about their
-agreement. This is the most load-bearing unresolved item in the design: it decides every
-same-field conflict where both sides changed the record, which is the case the merge rule
-exists for. The brief's own worked example — city and phone — is two different fields and
-never exercises it.
+`edited_at` — a `clock_timestamp()` captured after the row lock — against Salesforce's
+`occurredAt`. Those are two wall clocks on two systems talking over the public internet,
+and the brief guarantees nothing about their agreement. This is the most load-bearing
+unresolved item in the design: it decides every same-field conflict where both sides
+changed the record, which is the case the merge rule exists for. The brief's own worked
+example — city and phone — is two different fields and never exercises it.
 
 ## Decision
 
 Assume a bounded clock skew of 2 seconds, with NTP on both sides.
 
-- If the gap between commit time and `occurredAt` is wider than 2 seconds, the timestamps
+- If the gap between `edited_at` and `occurredAt` is wider than 2 seconds, the timestamps
   decide.
 - If it falls inside 2 seconds, the order cannot honestly be determined, so it falls to
   the deterministic tiebreak — origin rank, then event id — and that history row is
@@ -27,7 +27,7 @@ Assume a bounded clock skew of 2 seconds, with NTP on both sides.
 ## Alternatives Considered
 
 ### Alternative 1: Trust the timestamps at any gap
-- **Pros**: TBD — not stated in the interview.
+- **Pros**: TBD — not weighed; recorded as unexamined rather than filled in afterwards.
 - **Cons**: Claims an ordering precision the two clocks do not have.
 - **Why not**: Inside the skew bound the order cannot honestly be determined.
 
@@ -39,7 +39,7 @@ Assume a bounded clock skew of 2 seconds, with NTP on both sides.
   never mistaken for a time-decided one.
 
 ### Negative
-- TBD — not stated in the interview.
+- TBD — not weighed; recorded as unexamined rather than filled in afterwards.
 
 ### Risks
 - The 2-second bound is an assumption the brief never gave. What skew the client can

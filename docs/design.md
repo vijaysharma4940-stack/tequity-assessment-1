@@ -36,14 +36,15 @@ quiet-hour rate              0.1 edits/s
 off-hours seconds per year   31,536,000 − 9,000,000 = 22,536,000 s
 off-hours edits per year     22,536,000 × 0.1 = 2,253,600 edits
 business-hours edits         10,000,000 − 2,253,600 = 7,746,400 edits
-business-hours mean          7,746,400 ÷ 9,000,000 = 0.8607 edits/s
-```
-
-**Bottom-up, from team sizes**
-
-```
-sales users (concurrently active)   120 × 20 edits/h = 2,400 edits/h
-portal users (concurrently active)   25 × 30 edits/h =   750 edits/h
+### Negative
+- A row lock per **field row** serialises writes to that field. Two users editing the
+  same field queue behind each other; two users editing different fields of the same
+  record do not, which is the defect the per-record version had.
+- In this model the lock costs effectively nothing: at 1.02 edits/s outbound across
+  5,000,000 records, collisions on one field row are rare, and there is no global
+  bottleneck. The only thing that would change that is a single hot field under repeated
+  writes, which nothing in these assumptions produces. Mass reassignment and imports are
+  throughput pressure, not lock contention.
 total                                                  3,150 edits/h
 bottom-up mean                       3,150 ÷ 3,600 s/h = 0.875 edits/s
 ```
@@ -269,7 +270,7 @@ one-directional — Salesforce edits look newer than they actually are — and t
 bound is calibrated against the wrong error entirely. If that turns out to be the case,
 the bound widens and the tiebreak region grows with it.
 
-See [ADR-0003](adr/0003-per-record-version-counter.md).
+See [ADR-0003](adr/0003-per-field-version-counter.md).
 
 ### 1.9 The "recently sent" window
 
@@ -513,20 +514,54 @@ which is the opposite of where most people would start.
 
 ## 4. The data we store
 
+### 4.1 Record identity
+
+A record has a **local `uuid` primary key** and a **nullable `salesforce_id`**. Both sides
+may create, so identity cannot be a Salesforce id:
+
+- A Salesforce-created record arrives with its id; we store it in `salesforce_id` and
+  mint the uuid ourselves.
+- A **portal-created** record has a uuid immediately and `salesforce_id` null. The create
+  call's response fills it in.
+- Every webhook resolves to a local row through that mapping, so an echo of our own
+  create matches the row that caused it instead of making a second one.
+- A portal-created **contact waits for its parent customer's `salesforce_id`** before its
+  own create goes out. There is no other way to express the parent link to Salesforce.
+
+Salesforce ids are normalised to 18 characters on the way in (Appendix A), so the
+15-character form cannot produce a second row.
+
+### 4.2 The fields
+
+The brief fixes the field set, and no others are synced.
+
+| `object_type` | fields |
+|---|---|
+| `Customer` | `name`, `status`, `owner` |
+| `Contact` | `full_name`, `phone`, `email`, `city`, `owner`, `parent_customer` |
+
+`parent_customer` is a field row like any other, so it merges, versions and keeps history
+on the same rules as the rest. Its value is the parent's local uuid.
+
+### 4.3 `record_fields` — the spine
+
+Primary key `(record_id, field)`, where `record_id` is the local uuid.
 
 | column | purpose |
 |---|---|
 | `value` | the current value of that field |
 | `version` | the per-field counter (1.8), what the optimistic check compares |
 | `edited_at` | `clock_timestamp()` captured after the row lock (1.8) |
-| `origin` | which system the current value came from |
+| `origin` | which system the current value came from; also the tiebreak rank (1.8) |
 | `actor` | who set it |
-| `source_event_id` | the event that produced it, where there was one |
+| `source_id` | `eventId` for a webhook, `portal:record_id:field:version` for a portal edit |
 
 Everything else in this design hangs off that one row.
 
-The other tables:
+### 4.4 The other tables
 
+- `records` — the uuid, `object_type`, `salesforce_id`, and the incomplete flag for stubs
+  (5.1).
 - `field_history` — append-only. Every superseded value with its actor, its time, and
   whether it was applied.
 - Attempted-writes audit log — rejected saves, which were never applied and so get no
@@ -535,12 +570,13 @@ The other tables:
   long. The duplicate guarantee in 8 lives on this table precisely because it never gets
   partitioned: a unique index on a partitioned table has to include the partition key,
   which would reduce `ON CONFLICT (event_id)` to per-partition uniqueness.
-- **Event payload table** — partitioned by time, kept short. Split from the dedupe key
-  for exactly that reason.
+- **Event payload table** — partitioned by time. Kept as long as the dedupe key for any
+  event that has not been processed, because a parked event's payload is the only copy of
+  what it said (8.1).
 - `outbound_queue` — durable pending work, coalesced by `(record_id, field)`, with
-  inflight state and backoff.
-- `sent_values` — loop-suppression fingerprints (1.9).
-- Stub parent rows — id-only customers flagged incomplete (5.1).
+  inflight state, lease, and attempts split by cause (6).
+- `sent_values` — loop-suppression fingerprints, with the send count and the lifecycle in
+  1.9.
 
 ---
 
@@ -566,13 +602,19 @@ run in.
    - If the contact's parent customer does not exist yet, create a stub (5.1).
    - Write `record_fields` for anything that wins, and a `field_history` row for
      everything, winners and losers alike.
-5. **Do not enqueue outbound.** A change whose origin is Salesforce never creates
-   outbound work (9). The corrective write in 1.6 is the single named exception.
+   - **For every field the event wins, cancel any pending outbound row for that field**
+     and remove its fingerprint; if that row is inflight, turn it into a verify row
+     (7.1). Skipping this is the permanent-divergence bug.
+5. **Do not enqueue new outbound work.** A change whose origin is Salesforce never
+   creates outbound work (9). Two named exceptions, both of which echo back to us and
+   both of which rely on loop suppression being in place first (1.11): the corrective
+   write in 1.6, and a resend triggered by a verify row (3, item 8).
 6. **Commit.** If the transaction rolls back, `processed_at` stays null and the worker
    retries it. The recovery path is our worker, never Salesforce redelivery.
 
 ### 5.1 A child arriving before its parent
 
+If a contact arrives before the customer it belongs to, we create a **stub customer row**
 carrying just the id and flagged incomplete, and apply the contact's own fields normally
 — phone, email and city do not depend on the parent. When the customer webhook turns up
 it populates the stub through the same merge rule.
@@ -606,8 +648,10 @@ Assembled the same way: each step is decided elsewhere, this is the order.
 6. **Call Salesforce**, under the limiter at 80 req/s, retries counted against the same
    budget (1.4).
 7. **Handle the outcome.** A 4xx is not one thing, so it does not get one rule. Nothing
-   here is retried with backoff: a permanent failure retried spends cap on a call that
-   can never succeed, which is the same mistake as the futile retries in 10.
+   here is retried blindly: a permanent failure retried spends cap on a call that can
+   never succeed, which is the same mistake as the futile retries in 10. **`attempts` is
+   split by cause: only a permanent 4xx can dead-letter. Transient causes never do — they
+   keep the work, the way the brief requires.**
 
    | outcome | what it means | what happens |
    |---|---|---|
@@ -616,6 +660,7 @@ Assembled the same way: each step is decided elsewhere, this is the order.
    | 404 | the record is not there | dead-letter and page — it probably means the stub logic manufactured a phantom (5.1) |
    | 400, 422 | validation | dead-letter immediately |
    | 5xx sustained | Salesforce is unwell | the breaker opens and the drain rules in 10 take over |
+   | transport — DNS failure, connection refused, timeout | we cannot reach Salesforce at all | consecutive failures open the breaker; the work is kept, never dead-lettered |
 
    One dead-lettered row does not stop the queue; the rest keeps draining. A spike past
    the 0.1% threshold is a different thing — that means something systemic changed in
@@ -626,20 +671,46 @@ Assembled the same way: each step is decided elsewhere, this is the order.
 
 ## 7. The rule when both sides change the same record
 
+Each field resolves independently, and nothing ever writes a whole record.
 
 - Inside the portal, the per-field version counter decides.
 - Across systems, `edited_at` against `occurredAt` decides, inside the skew rule in 1.8.
-- Ties go to origin rank, then event id.
+- Ties go to origin rank, then source id (1.8).
 
 Every losing value that was applied stays in `field_history` with its actor and its time.
 A rejected save was never applied, so it goes to the attempted-writes audit log instead
 (1.10).
 
-The brief's own case therefore holds by construction: city and phone are different rows
-and neither can touch the other. New phone, and Noida is still there.
+### 7.1 A losing portal edit must not still be sent
 
----
+**When an inbound event wins the merge for a field, any pending outbound row for that
+field is cancelled and marked superseded.** If the row is already inflight it cannot be
+unsent, so it becomes a verify row instead (3, item 8).
 
+This is not scoped to the full-record branch — it applies to every inbound win, in the
+adopted design too. Without it the two sides diverge permanently and both believe they
+have converged:
+
+```
+12:00:00.0  finance sets phone=P1, edited_at=12:00:00.0; outbound row (rec,phone,P1) pending
+12:00:05.0  sales sets phone=P2 in Salesforce, occurredAt=12:00:05.0
+12:00:06    webhook arrives; 5 s gap > the 2 s bound, so timestamps decide
+            Salesforce wins: portal current = P2, our P1 → field_history applied=false
+12:00:07    the dispatcher sends the still-pending P1. Salesforce now holds P1.
+            The echo is suppressed as our own, so nothing corrects it.
+→ portal P2, Salesforce P1, no further event reconciles them.
+```
+
+Cancelling the row also removes its fingerprint (1.9), so the cancellation cannot in turn
+swallow a genuine Salesforce edit carrying that value.
+
+### 7.2 The brief's own case
+
+City and phone are different rows and neither can touch the other: new phone, and Noida
+is still there. That holds **by construction** — which is the point. The brief's example
+is two *different* fields, so it never exercises the cross-system rule at all. 7.1 is
+what that rule looks like when the same field is contested, and it is the case worth
+asking about.
 
 ---
 
@@ -647,6 +718,9 @@ and neither can touch the other. New phone, and Noida is still there.
 
 ### 8.1 A duplicate
 
+The endpoint verifies the event, then claims it, then returns 200 — all before any
+processing. Verification is not processing: nothing is stored until the signature and the
+payload shape have passed (3, item 5).
 
 ```sql
 INSERT INTO inbound_events (...) VALUES (...) ON CONFLICT (event_id) DO NOTHING
@@ -655,18 +729,29 @@ INSERT INTO inbound_events (...) VALUES (...) ON CONFLICT (event_id) DO NOTHING
 The primary key is the guarantee. The database rejects the second copy before any logic
 runs. Zero rows inserted means we return 200 and stop — no merge, no history row.
 
-Processing is a separate pass. Claim, merge, history, and any corrective enqueue from 1.6
-go in **one transaction**. If it rolls back, `processed_at` stays null and our own worker
-picks the event up on the next pass.
+If the `eventId` assumption in 1.13 turns out to be wrong, the content fingerprint
+described there is the second line: `record_id`, field, value and `occurredAt` inside a
+window. It is weaker, because identical edits collide, which is why it is second and not
+first.
+
+Processing is a separate pass. Claim, merge, history, and any corrective enqueue go in
+**one transaction**. If it rolls back, `processed_at` stays null and our own worker picks
+the event up on the next pass.
 
 The recovery path is our worker, not Salesforce redelivery. We never depend on Salesforce
 retrying anything. If claim and history could commit separately, our own dedupe would
 make a loss permanent — the worst version of that bug.
 
----
+**An inbound event never dead-letters.** A poison event *parks*: `processed_at` stays
+null, its payload is retained for as long as its dedupe key, and it alerts. Dead-lettering
+it would be that same worst version of the bug by another route — the dedupe key would
+reject every redelivery, and with the payload aged out of its partition there would be no
+copy of what the event said. Parking keeps the only evidence and keeps the recovery path
+open.
 
 ### 8.2 An older change arriving after a newer one
 
+The older change never becomes current. The comparison is always against the stored
 value's **per-field** ordering tuple, never against arrival order.
 
 It still gets a `field_history` row with `applied = false`, so the earlier edit, who made
@@ -677,24 +762,35 @@ applies normally.
 
 ---
 
-
----
-
 ## 9. The rule that stops a loop
 
+Three defences, in order:
 
-1. **Structural.** A change whose origin is Salesforce never enqueues outbound work. This
-   kills the common case outright.
+1. **Structural.** A change whose origin is Salesforce does not enqueue outbound work.
+   This kills the common case outright. It is not absolute: 5, step 5 names the two
+   exceptions — the corrective write after an inflight call (1.6) and a resend triggered
+   by a verify row — and both exist precisely because our own write has to be undone or
+   completed. Defence 1 cannot cover those by construction, which is why defences 2 and 3
+   carry them.
 2. **By actor.** The echo arrives with `changedBy` set to the integration user (1.11).
-3. **By fingerprint**, if that tag is not there: `record_id`, field and normalised value
-   are written to `sent_values` before the call, and matched inside the 5-minute window
-   (1.9). The entry is single use — our own echo consumes it.
+3. **By fingerprint**, if that tag is not there: `record_id`, field and the normalised
+   value are written to `sent_values` before the call, and matched inside the 5-minute
+   window. The entry carries a count equal to the number of sends, and is removed when
+   the row is cancelled or dead-lettered (1.9).
 
-If all three miss, it still cannot run away. The echo carries a value we already hold,
-with an equal or older tuple, so nothing changes and nothing is enqueued. The three
-defences exist to stop a loop costing API budget, not to stop a runaway.
+**If all three miss, it still cannot run away** — but be precise about why. The echo
+carries a value we already hold, so the merge is a no-op: no change, no history row, no
+enqueue. The tuple is *not* older — Salesforce stamps the echo at the moment it applied
+our write, so it is strictly newer than our `edited_at`. It is value-equality that stops
+the loop, not ordering.
 
----
+The no-op is total: an equal value leaves `actor`, `origin` and the ordering tuple
+untouched. Otherwise every echo would rewrite the current value's attribution to the
+integration user seconds after a finance user set it, and the "who" the brief requires
+would be destroyed on every single portal edit.
+
+The three defences exist to stop a loop costing API budget. Value-equality is what stops
+a runaway.
 
 
 ---
@@ -707,11 +803,16 @@ Postgres, nothing in memory. Inflight rows whose **lease has expired** become ve
 on restart, with the three-case read-back from 3, item 8 — not a blind resend. The lease
 is what lets a restarting node tell its own crashed rows from another node's live ones.
 
+**A verify row that cannot be verified stays `pending_verify`.** During the outage the
+read-back is itself a Salesforce call, so a restart mid-outage leaves those rows
+unresolvable. They are never sent and never dropped; they simply wait. When the breaker
+closes, **verifies run first**, before the drain — resolving them is what tells us
+whether their values still need sending at all.
+
 If no webhooks arrive during the outage — the worst case the brief allows — nothing
-inbound queues, and the
-whole outage is a portal-side problem. If Salesforce's event delivery survives while its
-REST API is down, the backlog below is an under-count and the 42,494 figure in 1.7 is an
-over-count. Both move on the same unknown.
+inbound queues, and the whole outage is a portal-side problem. If Salesforce's event
+delivery survives while its REST API is down, the backlog below is an under-count and the
+42,494 figure in 1.7 is an over-count. Both move on the same unknown.
 
 ### Why per-row backoff is the wrong mechanism here
 
@@ -794,7 +895,7 @@ different incidents.
 | outcome | threshold | action |
 |---|---|---|
 | 429 | over 1% | page — it means the limiter is wrong |
-| 5xx | over 5% for 2 minutes | open the breaker and notify; escalate to the client only past the 6-hour window, because that is when the inbound gap grows beyond what this design covers |
+| 5xx, or transport failure | 5xx over 5% for 2 minutes, or consecutive transport failures | open the breaker and notify; escalate to the client only past the 6-hour window, because that is when the inbound gap grows beyond what this design covers |
 | 4xx (excluding 429) | over 0.1% | page, and call the integration owner — it never self-heals, and it may be a Salesforce validation-rule change. At this threshold the dispatcher pauses: a spike means something systemic changed in Salesforce (6, step 7) |
 
 **A fourth, watched but not counted in the three: inbound webhook arrival rate hitting

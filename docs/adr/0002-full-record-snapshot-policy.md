@@ -20,14 +20,14 @@ The time is stored as `observed_at`, not `occurred_at`.
 ## Alternatives Considered
 
 ### Alternative 1: Apply any field that genuinely differs, treating event time as an upper bound
-- **Pros**: TBD — not stated in the interview.
-- **Cons**: TBD — not stated in the interview.
+- **Pros**: TBD — not weighed; recorded as unexamined rather than filled in afterwards.
+- **Cons**: TBD — not weighed; recorded as unexamined rather than filled in afterwards.
 - **Why not**: A stale value beats a newer portal edit, losing exactly the change the
   brief is protecting.
 
 ### Alternative 2: Apply a differing field only when no pending or recently sent outbound work exists for that field, on the grounds that ours is newer by construction
-- **Pros**: TBD — not stated in the interview.
-- **Cons**: TBD — not stated in the interview.
+- **Pros**: TBD — not weighed; recorded as unexamined rather than filled in afterwards.
+- **Cons**: TBD — not weighed; recorded as unexamined rather than filled in afterwards.
 - **Why not**: Ours is not newer by construction. A Salesforce edit made after our queued
   portal edit would be dropped. Rejected rather than patched a third time: the full-record
   fallback cannot preserve the invariant.
@@ -62,3 +62,15 @@ The corrective write enqueued behind an inflight call is a value we learned from
 Salesforce, written back to Salesforce. It echoes. That echo is suppressed by the loop
 rule, which makes loop suppression a prerequisite for this ADR being correct at all, not
 a later feature. The build order in the design document reflects that.
+
+## Amendment, 2026-12-10
+
+The cancellation rule in the addendum above was scoped to this ADR's own branch, which
+was wrong. It is now general: **any inbound event that wins the merge for a field cancels
+pending outbound rows for that field**, in the adopted changed-fields design as much as
+in the full-record fallback, and an inflight row becomes a verify row instead. Scoped as
+written, the adopted design had no cancellation rule at all and diverged permanently —
+see design document §7.1 for the interleaving.
+
+Cancelling a row also removes its loop-suppression fingerprint (§1.9), so cancellation
+cannot in turn swallow a genuine Salesforce edit carrying that value.

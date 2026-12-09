@@ -1,4 +1,4 @@
-# ADR-0003: Per-record version counter for portal-against-portal ordering
+# ADR-0003: Per-field version counter, and what orders a cross-system conflict
 
 **Date**: 2026-12-09
 **Status**: accepted
@@ -23,35 +23,39 @@ rank, then event id.
 ## Alternatives Considered
 
 ### Alternative 1: The client clock
-- **Pros**: TBD — not stated in the interview.
-- **Cons**: TBD — not stated in the interview.
+- **Pros**: TBD — not weighed; recorded as unexamined rather than filled in afterwards.
+- **Cons**: TBD — not weighed; recorded as unexamined rather than filled in afterwards.
 - **Why not**: Explicitly rejected as the ordering source.
 
 ### Alternative 2: The time the form was opened
-- **Pros**: TBD — not stated in the interview.
-- **Cons**: TBD — not stated in the interview.
+- **Pros**: TBD — not weighed; recorded as unexamined rather than filled in afterwards.
+- **Cons**: TBD — not weighed; recorded as unexamined rather than filled in afterwards.
 - **Why not**: Explicitly rejected as the ordering source.
 
 ## Consequences
 
 ### Positive
 - Same-tick portal saves serialise, so there is no tie to break within the portal.
+- Two users editing *different* fields of the same record never block or reject each
+  other, and neither does an inbound Salesforce edit to an unrelated field.
 
 ### Negative
-- A row lock per record serialises every write to that record. Two users on the same
-  record queue behind each other, and a slow transaction blocks it.
+- A row lock per field row serialises writes to that field. Two users editing the same
+  field queue behind each other, and a slow transaction blocks it.
 - In this model the lock costs effectively nothing: at 1.02 edits/s outbound across
-  5,000,000 records collisions are rare, and the counter is per record so there is no
-  global bottleneck. The only thing that would change that is a single hot record under
-  repeated writes, which nothing in these assumptions produces. Mass reassignment and
-  imports are throughput pressure, not lock contention.
+  5,000,000 records, collisions on one field row are rare and there is no global
+  bottleneck. Only a single hot field under repeated writes would change that, which
+  nothing in these assumptions produces. Mass reassignment and imports are throughput
+  pressure, not lock contention.
 
 ### Risks
-- The commit timestamp is compared against a Salesforce clock. Clock agreement between
+- `edited_at` is compared against a Salesforce clock. Clock agreement between
   the two systems is not given by the brief. Resolved by ADR-0007: a bounded skew of
   2 seconds, below which the deterministic tiebreak decides.
-- `eventId` is used as a tiebreak. Whether it is monotonic or comparable is not given by
-  the brief. TBD — not addressed in the interview.
+- `eventId` is used as a tiebreak key. Whether it is monotonic or comparable is not given
+  by the brief. Uniqueness is all this use needs, and ordering is not claimed; recorded
+  as open question 11. A portal edit has no `eventId`, so it carries
+  `portal:record_id:field:version` instead — see the design document §1.8.
 
 ## Amendment, 2026-12-09
 
