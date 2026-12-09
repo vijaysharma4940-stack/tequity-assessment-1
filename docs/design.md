@@ -36,15 +36,14 @@ quiet-hour rate              0.1 edits/s
 off-hours seconds per year   31,536,000 − 9,000,000 = 22,536,000 s
 off-hours edits per year     22,536,000 × 0.1 = 2,253,600 edits
 business-hours edits         10,000,000 − 2,253,600 = 7,746,400 edits
-### Negative
-- A row lock per **field row** serialises writes to that field. Two users editing the
-  same field queue behind each other; two users editing different fields of the same
-  record do not, which is the defect the per-record version had.
-- In this model the lock costs effectively nothing: at 1.02 edits/s outbound across
-  5,000,000 records, collisions on one field row are rare, and there is no global
-  bottleneck. The only thing that would change that is a single hot field under repeated
-  writes, which nothing in these assumptions produces. Mass reassignment and imports are
-  throughput pressure, not lock contention.
+business-hours mean          7,746,400 ÷ 9,000,000 = 0.8607 edits/s
+```
+
+**Bottom-up, from team sizes**
+
+```
+sales users (concurrently active)   120 × 20 edits/h = 2,400 edits/h
+portal users (concurrently active)   25 × 30 edits/h =   750 edits/h
 total                                                  3,150 edits/h
 bottom-up mean                       3,150 ÷ 3,600 s/h = 0.875 edits/s
 ```
@@ -804,6 +803,7 @@ a runaway.
 
 ## 10. The 6-hour Salesforce outage
 
+### What is on disk
 
 `outbound_queue` pending rows with their backoff, `sent_values`, and the stubs. All in
 Postgres, nothing in memory. Inflight rows whose **lease has expired** become verify rows
@@ -931,6 +931,7 @@ Out of scope by my own decision, stated rather than left silent:
 
 ## Appendix A. Implementation notes carried from the database review
 
+Named rather than designed around, since code is optional:
 
 - `FOR NO KEY UPDATE` on the parent customer, not `FOR UPDATE`, so a customer save does
   not block contact writes holding `FOR KEY SHARE`.
