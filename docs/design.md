@@ -8,8 +8,9 @@ Structured to the outline the brief prescribes.
 
 ### 1.1 Edit rate
 
-The brief leaves the peak edit rate open. I estimated it two ways and took the pair
-because they agree.
+The brief leaves the peak edit rate open. I estimated it two ways and cross-checked one
+against the other. What justifies using the result is not that the two agree — see 1.1.1,
+where the design is shown not to depend on the number at all.
 
 **Top-down, from the record base**
 
@@ -629,7 +630,8 @@ run in.
    duplicate: return 200 and stop (8).
 3. **The worker picks it up** on its next pass, selecting rows with `processed_at IS
    NULL`.
-4. **Resolve, in one transaction** — claim, merge, history, and any corrective enqueue:
+4. **Resolve, in one transaction** — mark it processed, merge, history, and any
+   corrective enqueue:
    - Per field, never per record. The ordering tuple decides, not arrival order (7, 8).
    - `occurredAt` against `edited_at`, inside the skew rule (1.8).
    - If the contact's parent customer does not exist yet, create a stub (5.1).
@@ -641,7 +643,9 @@ run in.
 5. **Do not enqueue new outbound work.** A change whose origin is Salesforce never
    creates outbound work (9). Two named exceptions, both of which echo back to us and
    both of which rely on loop suppression being in place first (1.11): the corrective
-   write in 1.6, and a resend triggered by a verify row (3, item 8).
+   write in 1.6 — **full-record fallback only**, since under the changed-fields assumption
+   an inflight row becomes a verify row and there is no corrective enqueue at all — and a
+   resend triggered by a verify row (3, item 8).
 6. **Commit.** If the transaction rolls back, `processed_at` stays null and the worker
    retries it. The recovery path is our worker, never Salesforce redelivery.
 
