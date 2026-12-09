@@ -1,11 +1,12 @@
 # 10-minute walkthrough — running order
 
-Structure only. The content of each beat is written during the interview that follows;
-nothing below is a script.
+Structure first, then each beat as it is settled in the interview. Nothing here is a
+script; the beat sections record what the walkthrough has to land, in my own words.
 
 **Hard stop at 10 minutes.** They have said they will stop you and ask questions, so the
 budget assumes the last beat may be cut short — which is why the arithmetic goes last and
-the assumptions go first.
+the assumptions go first. The brief states that order for the walkthrough itself, so there
+are two reasons for it, not one.
 
 | # | beat | minutes | running | draws on |
 |---|---|---|---|---|
@@ -14,10 +15,46 @@ the assumptions go first.
 | 3 | The rules: conflict, order, loops, outage | 4:00 | 8:00 | §5–§10 |
 | 4 | The arithmetic | 2:00 | 10:00 | §1.1, §1.1.1, §10 |
 
-## Beat 3 is the one that overruns
+Beat 3 takes the biggest share because four rules in four minutes is already tight.
+
+---
+
+## Beat 1 — Assumptions, and the questions still open (2:30)
+
+**Open with the edit rate, but lead with the fact that the design does not depend on it.**
+
+The number is 5 edits/sec peak. The sentence I actually lead with is that it is not
+load-bearing: at 10× — 8.6 edits/s — I am still 39× under the cap and the outage drain is
+10 minutes. That tells them inside the first thirty seconds which of my inputs matter and
+which do not.
+
+**Second assumption, one line only.** Webhooks carry changed fields. That is why the merge
+rule is per field, and why the brief's own city-and-phone case cannot break.
+
+**Three open questions.** Each one gets the question and one sentence on what changes if
+the answer goes the other way.
+
+| # | question | if the answer goes the other way |
+|---|---|---|
+| 1 | Can we ask Salesforce what changed during the outage window? | Yes, and recovery gets a reconciliation sweep and the gap closes in minutes; no, and those Salesforce edits are permanently missing — and the client hears that from me rather than finding it later. |
+| 2 | Do we get a read API at all? | The brief grants create and update only, and three things lean on reads — the verify read-back, the breaker probe, the sweep. If it is create and update only, verify stops being an observation and becomes a policy guess. |
+| 3 | Do bulk jobs exist — imports, mass owner reassignment? | If they do, the headroom figure is fiction, because the whole estimate is built on humans typing; bulk needs a separate path with its own budget. |
+
+**A fourth, named only if they are still with me.** Whether `occurredAt` is edit time or
+emit time — that is what the 2-second skew bound is calibrated against.
+
+---
+
+## Beat 2 — The diagram: who calls whom (1:30)
+
+_Not yet interviewed._
+
+---
+
+## Beat 3 — The rules (4:00)
 
 Four rules in four minutes is one minute each, including the interleaving that motivates
-each one. That is the beat to rehearse against a clock, and the one to have a 2-minute
+each one. This is the beat to rehearse against a clock, and the one to have a 2-minute
 version of ready.
 
 | rule | § |
@@ -26,6 +63,16 @@ version of ready.
 | duplicate webhook | §8.1 |
 | older change after a newer one | §8.2 |
 | the loop | §9 |
+
+_Not yet interviewed._
+
+---
+
+## Beat 4 — The arithmetic (2:00)
+
+_Not yet interviewed._
+
+---
 
 ## What each beat has to land
 
