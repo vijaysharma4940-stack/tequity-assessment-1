@@ -214,6 +214,13 @@ to `occurredAt`. Not the client clock, and not the time the form was opened.
 
 **Cross-system ties** fall to origin rank, then event id.
 
+**Clock skew.** Commit time and `occurredAt` are two clocks on two systems. Assuming a
+bounded skew of 2 seconds with NTP on both sides: if the gap is wider than 2 seconds the
+timestamps decide; if it falls inside 2 seconds the order cannot honestly be determined,
+so it falls to the deterministic tiebreak and the history row is marked **tiebreak
+decided** rather than **time decided**. Arbitrary, but deterministic, and both sides land
+the same way. See [ADR-0007](adr/0007-bounded-clock-skew.md).
+
 See [ADR-0003](adr/0003-per-record-version-counter.md).
 
 ### 1.9 The "recently sent" window
@@ -288,6 +295,8 @@ Ranked on mitigability: I can design around bulk jobs, I can't recover missing d
 2. **What does a webhook carry for `changedBy` when the change came from our own API
    call?** Loop suppression and the snapshot policy both depend on the answer — see 1.11.
 3. **Bulk jobs, imports, and mass owner reassignment.** The brief never mentions them and
+7. **What clock skew can the client actually guarantee between the two systems?** The
+   2-second bound in 1.8 is assumed, not given — see ADR-0007.
    they would break the whole rate estimate.
 4. **If webhooks carry full records, are per-field modified timestamps available?**
    Without them the brief's own history requirement cannot be met — see 1.6.
@@ -317,6 +326,10 @@ Ranked on mitigability: I can design around bulk jobs, I can't recover missing d
    limiter.
 8. Inflight ambiguity: a call that was in flight when we crashed, where we do not know
    whether Salesforce applied it.
+   On restart these become **verify rows**: read that field from Salesforce, push the
+   result through the inbound path as an observation, and let the merge rule decide
+   whether our value still needs sending. Only rows inflight at the moment of the crash
+   are ambiguous — tens, not thousands — so the extra API calls cost nothing.
 9. Outage drain and backoff.
 10. Observability.
 
@@ -354,3 +367,17 @@ A rejected save was never applied, so it goes to the attempted-writes audit log 
 
 The brief's own case therefore holds by construction: city and phone are different rows
 and neither can touch the other. New phone, and Noida is still there.
+
+---
+
+## 6. The rule for a duplicate webhook
+
+```sql
+INSERT INTO inbound_events (...) VALUES (...) ON CONFLICT (event_id) DO NOTHING
+```
+
+The primary key is the guarantee. The database rejects the second copy before any logic
+runs. Zero rows inserted means we return 200 and stop — no merge, no history row.
+
+History is only ever written inside the transaction that successfully claimed the event,
+so the two cannot drift apart.

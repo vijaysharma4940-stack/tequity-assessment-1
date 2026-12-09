@@ -46,6 +46,7 @@ comparable to `occurredAt`. Cross-system ties fall to origin rank, then event id
 
 ### Risks
 - The commit timestamp is compared against a Salesforce clock. Clock agreement between
-  the two systems is not given by the brief. TBD — not addressed in the interview.
+  the two systems is not given by the brief. Resolved by ADR-0007: a bounded skew of
+  2 seconds, below which the deterministic tiebreak decides.
 - `eventId` is used as a tiebreak. Whether it is monotonic or comparable is not given by
   the brief. TBD — not addressed in the interview.
