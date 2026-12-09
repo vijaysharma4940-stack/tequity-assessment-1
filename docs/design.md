@@ -28,6 +28,12 @@ working seconds per year     10 h/day × 250 days/year × 3600 s/h = 9,000,000 s
 compression factor           31,536,000 ÷ 9,000,000 = 3.504
 ```
 
+Applied directly, that factor gives `0.3171 × 3.504 = 1.1111 edits/s`, which is the same
+as `10,000,000 ÷ 9,000,000`. **That is not the figure carried forward,** and a reader
+reproducing it should know why: 1.1111 assumes nothing at all happens outside business
+hours. Once the quiet hours are taken out of the same churn budget, the business-hours
+mean is lower.
+
 The quiet-hour rate comes out of the same annual budget rather than sitting on top of
 it, otherwise the assumed churn is no longer 2 touches per record per year:
 
@@ -48,13 +54,41 @@ total                                                  3,150 edits/h
 bottom-up mean                       3,150 ÷ 3,600 s/h = 0.875 edits/s
 ```
 
-**Convergence**
+**A consistency check, not corroboration**
 
 ```
 0.875 ÷ 0.8607 = 1.0166
 ```
 
-The two methods land 1.7% apart. That is why I trust the figure.
+The two methods land 1.7% apart. That is worth doing, but it is worth being honest about
+what it proves. Both estimates are built from parameters I chose — 120 and 25 users, 20
+and 30 edits per hour, 2 touches per record per year — so their agreement is not evidence
+that the rate is true. It shows only that I have not made an arithmetic or a unit error
+on the way to it.
+
+### 1.1.1 Why the number does not have to be right
+
+What actually justifies using it is that the design does not depend on it. Take the
+assumption and multiply it by ten:
+
+```
+business-hours mean      0.8607 × 10 = 8.607 edits/s
+physical ceiling         145 people × 4 saves/min ÷ 60 = 9.6667 edits/s
+outbound                 8.607 × 5/21 = 2.0493 req/s
+headroom                 80 ÷ 2.0493 = 39.0×
+6-hour backlog           2.0493 × 21,600 = 44,264.6 calls
+net drain rate           76 − 2.0493 = 73.951 req/s
+drain                    44,264.6 ÷ 73.951 = 598.6 s = 9.98 minutes
+```
+
+At ten times my assumption the business-hours mean is 8.607 edits/s against a physical
+ceiling of 9.6667 — so this is close to the most that 145 people can produce at all, and
+the month-end multiplier cannot also apply on top of it, because humans cannot type that
+fast. Even there, outbound sits 39× under budget and a six-hour backlog drains in under
+ten minutes.
+
+The design holds across any edit rate humans can physically produce. That is a far
+stronger claim than two estimates agreeing with each other.
 
 ### 1.2 Two peaks, not one
 
