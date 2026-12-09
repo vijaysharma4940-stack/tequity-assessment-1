@@ -221,6 +221,11 @@ so it falls to the deterministic tiebreak and the history row is marked **tiebre
 decided** rather than **time decided**. Arbitrary, but deterministic, and both sides land
 the same way. See [ADR-0007](adr/0007-bounded-clock-skew.md).
 
+**Assumption: `occurredAt` is edit time, not emit time.** If it is emit time the lag is
+one-directional — Salesforce edits look newer than they actually are — and the 2-second
+bound is calibrated against the wrong error entirely. If that turns out to be the case,
+the bound widens and the tiebreak region grows with it.
+
 See [ADR-0003](adr/0003-per-record-version-counter.md).
 
 ### 1.9 The "recently sent" window
@@ -294,16 +299,19 @@ Ranked on mitigability: I can design around bulk jobs, I can't recover missing d
    whole of 1.7 turns on the answer, and missing data cannot be recovered after the fact.
 2. **What does a webhook carry for `changedBy` when the change came from our own API
    call?** Loop suppression and the snapshot policy both depend on the answer — see 1.11.
-3. **Bulk jobs, imports, and mass owner reassignment.** The brief never mentions them and
-7. **What clock skew can the client actually guarantee between the two systems?** The
+3. **Is `occurredAt` edit time or emit time?** ADR-0007's bound assumes edit time. Emit
+   time is a one-directional lag, not skew, so the bound would be calibrated against the
+   wrong error — see 1.8.
+4. **What clock skew can the client actually guarantee between the two systems?** The
    2-second bound in 1.8 is assumed, not given — see ADR-0007.
+5. **Bulk jobs, imports, and mass owner reassignment.** The brief never mentions them and
    they would break the whole rate estimate.
-4. **If webhooks carry full records, are per-field modified timestamps available?**
+6. **If webhooks carry full records, are per-field modified timestamps available?**
    Without them the brief's own history requirement cannot be met — see 1.6.
-5. **Does the client want rejection or last-write-wins when two portal users collide on a
+7. **Does a Salesforce redelivery reuse the `eventId`?** See 1.12.
+8. **Does the client want rejection or last-write-wins when two portal users collide on a
    field?** Rejection is the default chosen here; the mechanism supports either — see
    1.10.
-6. **Does a Salesforce redelivery reuse the `eventId`?** See 1.12.
 
 ---
 
@@ -330,6 +338,15 @@ Ranked on mitigability: I can design around bulk jobs, I can't recover missing d
    result through the inbound path as an observation, and let the merge rule decide
    whether our value still needs sending. Only rows inflight at the moment of the crash
    are ambiguous — tens, not thousands — so the extra API calls cost nothing.
+   The read-back resolves into three cases:
+   - Salesforce holds our value — it landed. Mark done.
+   - Salesforce holds the pre-edit value, which we already hold as `old_value` in
+     `field_history` — it never landed. Resend.
+   - Salesforce holds a third value — someone wrote after us. Do not resend; take theirs
+     as inbound. That portal edit goes to history with `applied = false` and a reason,
+     and is surfaced back to the user rather than disappearing quietly, because the user
+     was already told the save succeeded. This case is not clean and is not presented as
+     clean.
 9. Outage drain and backoff.
 10. Observability.
 
@@ -381,3 +398,20 @@ runs. Zero rows inserted means we return 200 and stop — no merge, no history r
 
 History is only ever written inside the transaction that successfully claimed the event,
 so the two cannot drift apart.
+
+Claim, merge, history, and any corrective enqueue from 1.6 go in **one transaction**. If
+it rolls back, the event stays unclaimed and redelivery recovers it. If they commit
+separately, our own dedupe makes the loss permanent — the worst version of that bug.
+
+---
+
+## 7. The rule for an older change arriving after a newer one
+
+The older change never becomes current. The comparison is always against the stored
+value's ordering tuple, never against arrival order.
+
+It still gets a `field_history` row with `applied = false`, so the earlier edit, who made
+it, and when it happened all stay on record.
+
+Because resolution is per field, an older event touching a *different* field still
+applies normally.
