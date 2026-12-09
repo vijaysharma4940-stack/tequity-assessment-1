@@ -46,5 +46,12 @@ The time is stored as `observed_at`, not `occurred_at`.
 ### Risks
 - Open question raised by this decision: if webhooks are full record, per-field modified
   timestamps are needed or the brief's own history requirement cannot be met.
-- Unresolved: whether the queued outbound call still fires after the snapshot wins
-  current. TBD — not decided in the interview.
+
+## Addendum — cancellation of pending outbound work
+
+When a snapshot supersedes a field, any pending outbound row for that record and field is
+cancelled and marked superseded. Without this the policy undoes itself by pushing the
+loser to Salesforce.
+
+A row that is already inflight cannot be unsent. It is allowed to finish, and the winning
+value is enqueued behind it, so both sides still converge.

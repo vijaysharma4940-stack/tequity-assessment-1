@@ -1,0 +1,38 @@
+# ADR-0006: Coalesce pending outbound work by record and field
+
+**Date**: 2026-12-09
+**Status**: accepted
+**Deciders**: design author
+
+## Context
+
+Two portal users editing the same field in quick succession would otherwise produce two
+queued Salesforce calls, the first carrying a value that is already superseded before it
+is sent.
+
+## Decision
+
+Enqueueing a field that already has a pending row replaces that row's value instead of
+adding a second row.
+
+## Alternatives Considered
+
+### Alternative 1: Queue every edit as its own outbound row
+- **Pros**: TBD — not stated in the interview.
+- **Cons**: Two API calls instead of one, and Salesforce sees the transient older value.
+- **Why not**: Both of those costs are avoidable and neither buys anything the brief asks
+  for.
+
+## Consequences
+
+### Positive
+- One API call instead of two.
+- Salesforce never sees the transient older value.
+- Our own history still carries both edits and both actors, which is what the brief
+  actually requires.
+
+### Negative
+- TBD — not stated in the interview.
+
+### Risks
+- TBD — not stated in the interview.

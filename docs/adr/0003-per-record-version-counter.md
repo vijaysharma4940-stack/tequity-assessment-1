@@ -36,7 +36,11 @@ comparable to `occurredAt`. Cross-system ties fall to origin rank, then event id
 - Same-tick portal saves serialise, so there is no tie to break within the portal.
 
 ### Negative
-- TBD — not stated in the interview.
+- A row lock per record serialises every write to that record. Two users on the same
+  record queue behind each other, and a slow transaction blocks it.
+- At 1.02 edits/s outbound across 5,000,000 records, collisions are rare, and the counter
+  is per record so there is no global bottleneck. A bulk job hammering one record would
+  feel it.
 
 ### Risks
 - The commit timestamp is compared against a Salesforce clock. Clock agreement between

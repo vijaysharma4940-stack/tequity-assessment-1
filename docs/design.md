@@ -220,6 +220,29 @@ longer than the worst write-to-echo gap, short enough not to swallow real change
 
 See [ADR-0004](adr/0004-five-minute-recently-sent-window.md).
 
+### 1.10 Two portal users editing the same field
+
+**What the loser sees.** Optimistic concurrency. The save carries the field version the
+user loaded; if it has moved, the save is rejected and the user is shown the current
+value rather than having their edit silently eaten. For a finance portal correcting
+billing data, a silent overwrite is the wrong default.
+
+This is a product decision and needs the client's confirmation. If they want last-write-
+wins, the mechanism stays and we simply stop rejecting.
+
+The guard only works portal against portal, where we hold the version. Portal against
+Salesforce cannot be guarded the same way, because we may not know about the Salesforce
+edit yet.
+
+See [ADR-0005](adr/0005-optimistic-concurrency-on-portal-saves.md).
+
+**What we send Salesforce.** We coalesce. Enqueueing a field that already has a pending
+row replaces that row's value instead of adding a second one. One API call instead of
+two, and Salesforce never sees the transient older value. Our own history still carries
+both edits and both actors, which is what the brief actually requires.
+
+See [ADR-0006](adr/0006-coalesce-pending-outbound-by-record-and-field.md).
+
 ---
 
 ## 2. Open questions
@@ -232,6 +255,9 @@ Ranked on mitigability: I can design around bulk jobs, I can't recover missing d
    they would break the whole rate estimate.
 3. **If webhooks carry full records, are per-field modified timestamps available?**
    Without them the brief's own history requirement cannot be met — see 1.6.
+4. **Does the client want rejection or last-write-wins when two portal users collide on a
+   field?** Rejection is the default chosen here; the mechanism supports either — see
+   1.10.
 
 ---
 
