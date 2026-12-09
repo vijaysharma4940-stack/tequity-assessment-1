@@ -342,6 +342,9 @@ Ranked on mitigability: I can design around bulk jobs, I can't recover missing d
    - Salesforce holds our value — it landed. Mark done.
    - Salesforce holds the pre-edit value, which we already hold as `old_value` in
      `field_history` — it never landed. Resend.
+     (If someone deliberately sets the field back to the pre-edit value, this case fires
+     and we resend over an intentional revert. Low severity, noted rather than engineered
+     around.)
    - Salesforce holds a third value — someone wrote after us. Do not resend; take theirs
      as inbound. That portal edit goes to history with `applied = false` and a reason,
      and is surfaced back to the user rather than disappearing quietly, because the user
@@ -387,7 +390,7 @@ and neither can touch the other. New phone, and Noida is still there.
 
 ---
 
-## 6. The rule for a duplicate webhook
+The endpoint stores the raw event and returns 200 **before** any processing:
 
 ```sql
 INSERT INTO inbound_events (...) VALUES (...) ON CONFLICT (event_id) DO NOTHING
@@ -396,22 +399,51 @@ INSERT INTO inbound_events (...) VALUES (...) ON CONFLICT (event_id) DO NOTHING
 The primary key is the guarantee. The database rejects the second copy before any logic
 runs. Zero rows inserted means we return 200 and stop — no merge, no history row.
 
-History is only ever written inside the transaction that successfully claimed the event,
-so the two cannot drift apart.
+Processing is a separate pass. Claim, merge, history, and any corrective enqueue from 1.6
+go in **one transaction**. If it rolls back, `processed_at` stays null and our own worker
+picks the event up on the next pass.
 
-Claim, merge, history, and any corrective enqueue from 1.6 go in **one transaction**. If
-it rolls back, the event stays unclaimed and redelivery recovers it. If they commit
-separately, our own dedupe makes the loss permanent — the worst version of that bug.
+The recovery path is our worker, not Salesforce redelivery. We never depend on Salesforce
+retrying anything. If claim and history could commit separately, our own dedupe would
+make a loss permanent — the worst version of that bug.
 
 ---
 
 ## 7. The rule for an older change arriving after a newer one
 
 The older change never becomes current. The comparison is always against the stored
-value's ordering tuple, never against arrival order.
+value's **per-field** ordering tuple, never against arrival order.
 
 It still gets a `field_history` row with `applied = false`, so the earlier edit, who made
 it, and when it happened all stay on record.
 
 Because resolution is per field, an older event touching a *different* field still
 applies normally.
+
+---
+
+## 8. A child arriving before its parent
+
+If a contact arrives before the customer it belongs to, we create a **stub customer row**
+carrying just the id and flagged incomplete, and apply the contact's own fields normally
+— phone, email and city do not depend on the parent. When the customer webhook turns up
+it populates the stub through the same merge rule.
+
+Parking the whole event instead would block fields that have nothing to do with the
+missing row, and under an outage the parent might never arrive at all.
+
+---
+
+## 9. The rule that stops a loop
+
+Three defences, in order:
+
+1. **Structural.** A change whose origin is Salesforce never enqueues outbound work. This
+   kills the common case outright.
+2. **By actor.** The echo arrives with `changedBy` set to the integration user (1.11).
+3. **By fingerprint**, if that tag is not there: `recordId`, field and value are written
+   to `sent_values` before the call, and matched inside the 5-minute window (1.9).
+
+If all three miss, it still cannot run away. The echo carries a value we already hold,
+with an equal or older tuple, so nothing changes and nothing is enqueued. The three
+defences exist to stop a loop costing API budget, not to stop a runaway.
