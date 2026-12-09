@@ -643,11 +643,18 @@ Assembled the same way: each step is decided elsewhere, this is the order.
 4. **The dispatcher claims it.** A single dispatcher, so a newer pending row cannot be
    sent while an older one for the same field is still inflight. The claim sets inflight
    with a lease (`worker_id`, `started_at`).
-5. **Record the fingerprint before the call.** `record_id`, field and the normalised
+   Because a field's rows are strictly sequential — one inflight at a time — Salesforce
+   never has two updates to the same field in flight together, so it cannot apply them
+   out of send order.
+5. **If the record has no `salesforce_id` yet, this is a create, not an update** (4.1).
+   A portal-created contact waits for its parent customer's `salesforce_id` before its own
+   create goes out; the response fills in the id, and every later webhook resolves
+   through that mapping.
+6. **Record the fingerprint before the call.** `record_id`, field and the normalised
    value go to `sent_values`, so the echo can be recognised as ours (1.9).
-6. **Call Salesforce**, under the limiter at 80 req/s, retries counted against the same
+7. **Call Salesforce**, under the limiter at 80 req/s, retries counted against the same
    budget (1.4).
-7. **Handle the outcome.** A 4xx is not one thing, so it does not get one rule. Nothing
+8. **Handle the outcome.** A 4xx is not one thing, so it does not get one rule. Nothing
    here is retried blindly: a permanent failure retried spends cap on a call that can
    never succeed, which is the same mistake as the futile retries in 10. **`attempts` is
    split by cause: only a permanent 4xx can dead-letter. Transient causes never do — they
@@ -665,7 +672,7 @@ Assembled the same way: each step is decided elsewhere, this is the order.
    One dead-lettered row does not stop the queue; the rest keeps draining. A spike past
    the 0.1% threshold is a different thing — that means something systemic changed in
    Salesforce, and that is when the dispatcher pauses (11).
-8. **The echo comes back** as a webhook and is suppressed (9).
+9. **The echo comes back** as a webhook and is suppressed (9).
 
 ---
 
