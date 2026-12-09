@@ -146,16 +146,21 @@ hold, per field, and only treats genuinely different fields as changes. A field 
 what we already hold is a no-op: no history row, no outbound work.
 
 A differing field in a snapshot tells me what Salesforce holds *now*, not when it was
-set, so I cannot order it against my own edits at all. The rule for that case:
+set, so I cannot order it against my own edits at all. The full-record fallback simply
+cannot preserve the invariant — one timestamp for a whole snapshot destroys per-field
+ordering. So I state a policy rather than pretend to deduce an order:
 
-- Apply a differing field only if I have no pending, or recently sent, outbound work for
-  that field. If I do, my queued call carries my value anyway.
-- Store the time as `observed_at`, not `occurred_at`, so later comparisons do not treat
-  it as a precision it never had.
+- The snapshot wins current.
+- My pending edit drops to history with `applied = false`.
+- Both actors are kept.
+- The time is stored as `observed_at`, not `occurred_at`, so later comparisons do not
+  treat it as a precision it never had.
 
 Attribution gets weaker in the full-record case regardless: `changedBy` is one person for
 the whole payload, but the city may not be theirs. We know what changed and when we
 learned it, not reliably who changed it.
+
+See [ADR-0002](adr/0002-full-record-snapshot-policy.md).
 
 ### 1.7 Edits missed during the outage
 
@@ -168,29 +173,65 @@ The cost of that assumption, at the business-hours mean and the Salesforce-side 
 ```
 outage seconds            6 × 3600 = 21,600 s
 edits in the window       21,600 × 0.8607 = 18,591.12 edits
-Salesforce-side share     18,591.12 × 0.7619 = 14,164.6 edits
+Salesforce-side share     18,591.12 × 0.7619 = 14,164.66 edits
 ```
 
-Roughly 14,165 Salesforce edits we never hear about. Those records stay stale until
-someone touches them. This is a named gap with no fix, not an oversight.
+Worst case is an outage landing at month end, which runs at the sustained peak — 3× the
+business-hours mean by construction:
+
+```
+edits in the window       21,600 × 2.5821 = 55,773.36 edits
+Salesforce-side share     55,773.36 × 0.7619 = 42,494.0 edits
+```
+
+Both are stated; the design is built for the worse one. Those are Salesforce edits we
+never hear about. Under the changed-fields assumption only an edit to that same field
+heals the record, and for a billing city that is possibly never. This is a named gap with
+no fix, not an oversight.
 
 **If the answer is yes.** Recovery gets a reconciliation sweep that runs through the same
 inbound path and the same dedupe. Those are calls we make, so they spend the same cap:
 
 ```
-14,164.6 ÷ 80 req/s = 177.06 s
+mean case     14,164.66 ÷ 80 req/s = 177.06 s = 2.951 minutes
+worst case    42,494.0  ÷ 80 req/s = 531.18 s = 8.853 minutes
 ```
+
+See [ADR-0001](adr/0001-no-salesforce-replay-api.md).
+
+### 1.8 What decides order
+
+Two jobs, so two fields.
+
+**Portal against portal.** A per-record version counter, incremented under a row lock in
+the write transaction. Same-tick saves serialise, so there is no tie to break.
+
+**Portal against Salesforce.** The Postgres commit timestamp — the only thing comparable
+to `occurredAt`. Not the client clock, and not the time the form was opened.
+
+**Cross-system ties** fall to origin rank, then event id.
+
+See [ADR-0003](adr/0003-per-record-version-counter.md).
+
+### 1.9 The "recently sent" window
+
+Five minutes. The same constant as loop suppression, defined once rather than twice:
+longer than the worst write-to-echo gap, short enough not to swallow real changes.
+
+See [ADR-0004](adr/0004-five-minute-recently-sent-window.md).
 
 ---
 
 ## 2. Open questions
 
-Ranking between these two is not yet settled.
+Ranked on mitigability: I can design around bulk jobs, I can't recover missing data.
 
-- **Bulk jobs, imports, and mass owner reassignment.** The brief never mentions them and
-  they would break the whole rate estimate.
-- **Can we ask Salesforce for the records that changed during the outage window?** The
-  whole of 1.7 turns on the answer.
+1. **Can we ask Salesforce for the records that changed during the outage window?** The
+   whole of 1.7 turns on the answer, and missing data cannot be recovered after the fact.
+2. **Bulk jobs, imports, and mass owner reassignment.** The brief never mentions them and
+   they would break the whole rate estimate.
+3. **If webhooks carry full records, are per-field modified timestamps available?**
+   Without them the brief's own history requirement cannot be met — see 1.6.
 
 ---
 
