@@ -129,6 +129,10 @@ Not binding is not the same as not required. The limiter still gets built, we st
 off when told to slow down, and we still keep the work. What moves is where the limiter
 sits in the build order, not whether it exists.
 
+**Assumption: the signal to slow down is an HTTP 429.** The brief says only that
+Salesforce tells us to slow down; it does not name the mechanism. The rules sections stay
+generic and do not depend on the specific status code.
+
 ### 1.6 Webhook payload shape: changed fields only
 
 **Assumption: a webhook carries only the changed fields.**
@@ -141,23 +145,52 @@ field level from the start, which is the thing that stops the city being dropped
 hold, per field, and only treats genuinely different fields as changes. A field matching
 what we already hold is a no-op: no history row, no outbound work.
 
-Two things get worse in that case:
+A differing field in a snapshot tells me what Salesforce holds *now*, not when it was
+set, so I cannot order it against my own edits at all. The rule for that case:
 
-- **Timestamp.** A full-record snapshot carries one `occurredAt` for the whole payload,
-  but the city in it might have been set hours earlier by someone else. Applying that one
-  fresh timestamp to every field would let a stale value beat a newer portal edit, losing
-  exactly the change the brief is protecting. So the event time is treated as an upper
-  bound, and only genuinely differing fields are applied.
-- **Attribution.** `changedBy` is one person for the whole payload, but the city may not
-  be theirs. History in the full-record case is weaker: we know what changed and when we
-  learned it, not reliably who changed it.
+- Apply a differing field only if I have no pending, or recently sent, outbound work for
+  that field. If I do, my queued call carries my value anyway.
+- Store the time as `observed_at`, not `occurred_at`, so later comparisons do not treat
+  it as a precision it never had.
+
+Attribution gets weaker in the full-record case regardless: `changedBy` is one person for
+the whole payload, but the city may not be theirs. We know what changed and when we
+learned it, not reliably who changed it.
+
+### 1.7 Edits missed during the outage
+
+**Assumption: we cannot ask Salesforce what changed during the 6-hour window.** The brief
+raises it as an open question, so it is not given, and assuming no keeps the design
+correct if the answer turns out to be yes.
+
+The cost of that assumption, at the business-hours mean and the Salesforce-side share:
+
+```
+outage seconds            6 × 3600 = 21,600 s
+edits in the window       21,600 × 0.8607 = 18,591.12 edits
+Salesforce-side share     18,591.12 × 0.7619 = 14,164.6 edits
+```
+
+Roughly 14,165 Salesforce edits we never hear about. Those records stay stale until
+someone touches them. This is a named gap with no fix, not an oversight.
+
+**If the answer is yes.** Recovery gets a reconciliation sweep that runs through the same
+inbound path and the same dedupe. Those are calls we make, so they spend the same cap:
+
+```
+14,164.6 ÷ 80 req/s = 177.06 s
+```
 
 ---
 
 ## 2. Open questions
 
-1. **Bulk jobs, imports, and mass owner reassignment.** The brief never mentions them and
-   they would break the whole rate estimate. Top open question.
+Ranking between these two is not yet settled.
+
+- **Bulk jobs, imports, and mass owner reassignment.** The brief never mentions them and
+  they would break the whole rate estimate.
+- **Can we ask Salesforce for the records that changed during the outage window?** The
+  whole of 1.7 turns on the answer.
 
 ---
 
