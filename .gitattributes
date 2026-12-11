@@ -1,0 +1,4 @@
+# The raw session logs are the authoritative, unedited record of the chat history.
+# Git must not normalise their line endings on checkout, or a fresh clone would not
+# reproduce the bytes that were submitted.
+docs/chats/raw/*.jsonl -text
